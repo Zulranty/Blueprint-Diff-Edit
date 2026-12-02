@@ -32,6 +32,7 @@
 #include "ISourceControlRevision.h"
 #include "ISourceControlState.h"
 #include "ISinglePropertyView.h"
+#include "K2Node_FunctionEntry.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/ConfigCacheIni.h"
@@ -42,6 +43,7 @@
 #include "PropertyEditorModule.h"
 #include "SMyBlueprint.h"
 #include "SourceControlOperations.h"
+#include "Styling/AppStyle.h"
 #include "UObject/Linker.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
@@ -105,6 +107,8 @@ namespace
 	}
 
 	constexpr TCHAR LAYOUT_SECTION[] = TEXT("BlueprintDiffEdit.Layout");
+	constexpr TCHAR WORKING_TAB_SECTION[] = TEXT("BlueprintDiffEdit.WorkingTab");
+	constexpr TCHAR DIFF_TAB_SECTION[] = TEXT("BlueprintDiffEdit.DiffTab");
 	constexpr const TCHAR * PANE_SIZE_KEYS[] = {
 		TEXT("DiffWidth"), TEXT("FunctionsWidth"), TEXT("RevisionControlsHeight"), TEXT("FunctionsHeight")
 	};
@@ -205,15 +209,36 @@ namespace
 			return aPair.Working.Get() == aGraph;
 		});
 	}
+
+	FString GetGraphTabKey(const UEdGraph & aGraph, const UBlueprint & aBlueprint)
+	{
+		return aGraph.GraphGuid.IsValid() ? aGraph.GraphGuid.ToString(EGuidFormats::Digits)
+			: TEXT("Path:") + aGraph.GetPathName(&aBlueprint);
+	}
+
+	FString GetDiffTabKey(const FBlueprintDiffGraph & aRow, const UBlueprint & aWorking, const UBlueprint & aRevision)
+	{
+		if (aRow.Section == EBlueprintDiffSection::Settings)
+			return TEXT("Settings");
+		if (aRow.Section == EBlueprintDiffSection::Widgets)
+			return TEXT("Widgets");
+		if (const UEdGraph * const lGraph = aRow.Root.Working.Get())
+			return GetGraphTabKey(*lGraph, aWorking);
+		if (const UEdGraph * const lGraph = aRow.Root.Revision.Get())
+			return GetGraphTabKey(*lGraph, aRevision);
+		return {};
+	}
 }
 
 void SBlueprintDiffEdit::Construct(const FArguments & aArgs, const TSharedRef<IBlueprintEditor> & aEditor,
 	const TSharedRef<SDockTab> & aHostTab, UBlueprint * aBlueprint)
 {
 	m_Editor = aEditor;
-	m_LastFocusedWorkingGraph = aEditor->GetFocusedGraph();
 	m_HostTab = aHostTab;
 	m_WorkingBlueprint = aBlueprint;
+	DoRestoreTabs(*aEditor, *aBlueprint);
+	m_LastWorkingMode = aEditor->GetCurrentMode();
+	m_LastFocusedWorkingGraph = m_LastWorkingMode == DESIGNER_MODE ? nullptr : aEditor->GetFocusedGraph();
 	if (FPackageName::TryConvertLongPackageNameToFilename(aBlueprint->GetOutermost()->GetName(),
 		m_Filename, FPackageName::GetAssetPackageExtension()))
 		m_Filename = FPaths::ConvertRelativePathToFull(m_Filename);
@@ -233,7 +258,26 @@ void SBlueprintDiffEdit::Construct(const FArguments & aArgs, const TSharedRef<IB
 		.SelectionMode(ESelectionMode::Single)
 		.OnGenerateRow(this, &SBlueprintDiffEdit::DoBuildGraphRow)
 		.OnSelectionChanged(this, &SBlueprintDiffEdit::DoSelectGraph)
+		.OnMouseButtonClick_Lambda([this](FGraphPtr aGraph)
+		{
+			// A repeated click has no selection-change notification.
+			if (!aGraph || aGraph != m_SelectedGraph)
+				return;
+			if (aGraph->Section == EBlueprintDiffSection::Graph && aGraph->Root != m_DisplayedGraphs)
+				DoSelectGraph(aGraph, ESelectInfo::OnMouseClick);
+			else
+			{
+				DoSelectWorkingFunction(aGraph);
+				DoRememberDiffTab();
+			}
+		})
 		.OnContextMenuOpening(this, &SBlueprintDiffEdit::DoBuildGraphMenu);
+
+	const TSharedRef<SBlueprintDiffChanges> lChangedFiles = SNew(SBlueprintDiffChanges)
+		.Compact(true)
+		.ContextFilename(m_Filename.IsEmpty() ? FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()) : m_Filename)
+		.OnOpenBlueprint(aArgs._OnOpenBlueprint)
+		.OnBeforeReload(aArgs._OnBeforeReload);
 
 	const TSharedRef<SWidget> lRevisionControls =
 		SNew(SVerticalBox)
@@ -261,6 +305,15 @@ void SBlueprintDiffEdit::Construct(const FArguments & aArgs, const TSharedRef<IB
 			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
 			[
 				SNew(SButton)
+				.Tag("BlueprintDiffStageCurrentFile")
+				.Text(LOCTEXT("StageCurrentBlueprint", "Stage"))
+				.ToolTipText(LOCTEXT("StageCurrentBlueprintTip", "Stage the saved changes to this Blueprint."))
+				.IsEnabled(TAttribute<bool>::Create(TAttribute<bool>::FGetter::CreateSP(lChangedFiles, &SBlueprintDiffChanges::CanStageCurrentFile)))
+				.OnClicked(FOnClicked::CreateSP(lChangedFiles, &SBlueprintDiffChanges::StageCurrentFile))
+			]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(4.0f, 0.0f)
+			[
+				SNew(SButton)
 				.Text(LOCTEXT("CloseDiff", "Close Diff"))
 				.OnClicked(this, &SBlueprintDiffEdit::DoClosePanel)
 			]
@@ -279,8 +332,8 @@ void SBlueprintDiffEdit::Construct(const FArguments & aArgs, const TSharedRef<IB
 			.SelectionMode(ESelectionMode::Single)
 			.OnGenerateRow(this, &SBlueprintDiffEdit::DoBuildChangeRow)
 			.OnSelectionChanged(this, &SBlueprintDiffEdit::DoFocusChange)
-			.OnMouseButtonClick(this, &SBlueprintDiffEdit::DoSelectSettingMember)
-			.OnContextMenuOpening(this, &SBlueprintDiffEdit::DoBuildSettingMenu)
+			.OnMouseButtonClick(this, &SBlueprintDiffEdit::DoSelectChangeMember)
+			.OnContextMenuOpening(this, &SBlueprintDiffEdit::DoBuildChangeMenu)
 		];
 
 	constexpr float HANDLE_SIZE = 5.0f;
@@ -323,11 +376,7 @@ void SBlueprintDiffEdit::Construct(const FArguments & aArgs, const TSharedRef<IB
 					]
 					+ SSplitter::Slot().Value(1.0f - lChangedFilesSize).MinSize(128.0f)
 					[
-						SNew(SBlueprintDiffChanges)
-						.Compact(true)
-						.ContextFilename(m_Filename.IsEmpty() ? FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()) : m_Filename)
-						.OnOpenBlueprint(aArgs._OnOpenBlueprint)
-						.OnBeforeReload(aArgs._OnBeforeReload)
+						lChangedFiles
 					]
 				]
 				+ SSplitter::Slot().Value(1.0f - lFunctionsSize).MinSize(MIN_REVISION_WIDTH)
@@ -372,6 +421,7 @@ void SBlueprintDiffEdit::Construct(const FArguments & aArgs, const TSharedRef<IB
 
 SBlueprintDiffEdit::~SBlueprintDiffEdit()
 {
+	DoFlushTabs();
 	DoCancelGitHistory();
 	DoCancelRevision();
 	DoCancelPendingFocus();
@@ -414,10 +464,89 @@ void SBlueprintDiffEdit::Close()
 	const TSharedPtr<SDockTab> lTab = m_HostTab.Pin();
 	if (lTab && &lTab->GetContent().Get() == this)
 	{
+		if (const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin())
+			DoRememberWorkingTab(*lEditor);
+		DoFlushTabs();
 		m_WorkingEditorBox->SetContent(SNullWidget::NullWidget);
 		lTab->SetContent(m_OriginalContent.ToSharedRef());
 	}
 	m_HostTab.Reset();
+}
+
+void SBlueprintDiffEdit::DoRestoreTabs(IBlueprintEditor & aEditor, const UBlueprint & aBlueprint)
+{
+	if (aEditor.GetToolkitFName() == TEXT("WidgetBlueprintEditor") && aEditor.GetCurrentMode() != GRAPH_MODE)
+		static_cast<FBlueprintEditor &>(aEditor).SetCurrentMode(GRAPH_MODE);
+
+	m_TabStateKey = aBlueprint.GetPathName();
+	GConfig->GetString(DIFF_TAB_SECTION, *m_TabStateKey, m_SavedDiffTab, GEditorPerProjectIni);
+	GConfig->GetString(WORKING_TAB_SECTION, *m_TabStateKey, m_SavedWorkingTab, GEditorPerProjectIni);
+	if (m_SavedWorkingTab.IsEmpty())
+		return;
+
+	TArray<UEdGraph *> lGraphs;
+	aBlueprint.GetAllGraphs(lGraphs);
+	for (UEdGraph * const lGraph : lGraphs)
+	{
+		if (!IsValid(lGraph) || !lGraph->IsIn(&aBlueprint) || GetGraphTabKey(*lGraph, aBlueprint) != m_SavedWorkingTab)
+			continue;
+		if (aEditor.GetFocusedGraph() == lGraph || aEditor.OpenGraphAndBringToFront(lGraph, false))
+			return;
+	}
+	m_SavedWorkingTab.Reset();
+}
+
+SBlueprintDiffEdit::FGraphPtr SBlueprintDiffEdit::DoTakeSavedDiffTab(TConstArrayView<FGraphPtr> aRows)
+{
+	if (!m_RestoreDiffTab || aRows.IsEmpty())
+		return nullptr;
+	m_RestoreDiffTab = false;
+
+	const UBlueprint * const lWorking = m_WorkingBlueprint.Get();
+	const UBlueprint * const lRevision = m_RevisionBlueprint.Get();
+	if (m_SavedDiffTab.IsEmpty() || !lWorking || !lRevision)
+		return nullptr;
+
+	const FGraphPtr * const lSaved = aRows.FindByPredicate([&](const FGraphPtr & aRow)
+	{
+		return GetDiffTabKey(*aRow, *lWorking, *lRevision) == m_SavedDiffTab;
+	});
+	return lSaved ? *lSaved : nullptr;
+}
+
+void SBlueprintDiffEdit::DoRememberWorkingTab(const IBlueprintEditor & aEditor)
+{
+	m_LastWorkingMode = aEditor.GetCurrentMode();
+	m_LastFocusedWorkingGraph = m_LastWorkingMode == DESIGNER_MODE ? nullptr : aEditor.GetFocusedGraph();
+	const UBlueprint * const lBlueprint = m_WorkingBlueprint.Get();
+	const UEdGraph * const lGraph = m_LastFocusedWorkingGraph.Get();
+	if (lBlueprint && lGraph && lGraph->IsIn(lBlueprint))
+		DoSaveTab(WORKING_TAB_SECTION, m_SavedWorkingTab, GetGraphTabKey(*lGraph, *lBlueprint));
+}
+
+void SBlueprintDiffEdit::DoRememberDiffTab()
+{
+	const UBlueprint * const lWorking = m_WorkingBlueprint.Get();
+	const UBlueprint * const lRevision = m_RevisionBlueprint.Get();
+	if (m_SelectedGraph && lWorking && lRevision)
+		DoSaveTab(DIFF_TAB_SECTION, m_SavedDiffTab, GetDiffTabKey(*m_SelectedGraph, *lWorking, *lRevision));
+}
+
+void SBlueprintDiffEdit::DoSaveTab(const TCHAR * aSection, FString & aSavedTab, FString aTab)
+{
+	if (aTab.IsEmpty() || aTab == aSavedTab)
+		return;
+
+	aSavedTab = MoveTemp(aTab);
+	GConfig->SetString(aSection, *m_TabStateKey, *aSavedTab, GEditorPerProjectIni);
+	m_TabStateDirty = true;
+}
+
+void SBlueprintDiffEdit::DoFlushTabs()
+{
+	if (m_TabStateDirty && GConfig)
+		GConfig->Flush(false, GEditorPerProjectIni);
+	m_TabStateDirty = false;
 }
 
 FReply SBlueprintDiffEdit::DoClosePanel()
@@ -744,6 +873,7 @@ void SBlueprintDiffEdit::DoApplyRevision(UPackage * aRevisionPackage, const FStr
 	m_RevisionSlotTrees.Reset();
 	m_Revision = MoveTemp(aHistoryRevision);
 	m_Commit = aCommit;
+	m_RevisionSourcePackage = FPackagePath::FromLocalPath(aOriginalFilename).GetPackageFName();
 	m_RevisionBlueprint.Reset(lRevisionBlueprint);
 	if (!lRevisionBlueprint->SkeletonGeneratedClass)
 		FKismetEditorUtilities::GenerateBlueprintSkeleton(lRevisionBlueprint);
@@ -762,7 +892,7 @@ void SBlueprintDiffEdit::DoRebuildGraphList()
 	const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
 	const UEdGraph * const lFocusedGraph = lEditor && lEditor->GetCurrentMode() != DESIGNER_MODE ? lEditor->GetFocusedGraph() : nullptr;
 	// Reuse the comparison across the graph list, change rows and outlines during this refresh.
-	FBlueprintGraphDiffs lDiffs;
+	FBlueprintGraphDiffs lDiffs(m_RevisionSourcePackage);
 	const TGuardValue<FBlueprintGraphDiffs *> lCache(m_CurrentGraphDiffs, &lDiffs);
 	TArray<FGraphPtr> lNewList;
 	for (FBlueprintGraphChange & lChange : BlueprintDiffModel::FindChangedGraphs(lRevisionBlueprint, lWorkingBlueprint, &lDiffs))
@@ -791,7 +921,7 @@ void SBlueprintDiffEdit::DoRebuildGraphList()
 		return aLeft->Label.CompareTo(aRight->Label) < 0;
 	});
 
-	m_Settings = BlueprintDiffModel::FindChangedSettings(lRevisionBlueprint, lWorkingBlueprint);
+	m_Settings = BlueprintDiffModel::FindChangedSettings(lRevisionBlueprint, lWorkingBlueprint, m_RevisionSourcePackage);
 	if (!m_Settings.IsEmpty())
 	{
 		FGraphPtr lSettings = MakeShared<FBlueprintDiffGraph>();
@@ -815,14 +945,17 @@ void SBlueprintDiffEdit::DoRebuildGraphList()
 		}
 	}
 
-	FGraphPtr lSelection;
-	for (const FGraphPtr & lRow : lNewList)
+	FGraphPtr lSelection = DoTakeSavedDiffTab(lNewList);
+	if (!lSelection)
 	{
-		if (m_SelectedGraph && ((lRow->Section != EBlueprintDiffSection::Graph && lRow->Section == m_SelectedGraph->Section)
-			|| IsSameRootGraph(lRow->Root, m_SelectedGraph->Root)))
+		for (const FGraphPtr & lRow : lNewList)
 		{
-			lSelection = lRow;
-			break;
+			if (m_SelectedGraph && ((lRow->Section != EBlueprintDiffSection::Graph && lRow->Section == m_SelectedGraph->Section)
+				|| IsSameRootGraph(lRow->Root, m_SelectedGraph->Root)))
+			{
+				lSelection = lRow;
+				break;
+			}
 		}
 	}
 	if (!lSelection && lFocusedGraph)
@@ -850,7 +983,9 @@ void SBlueprintDiffEdit::DoRebuildGraphList()
 			m_GraphList->ClearSelection();
 		m_GraphList->RequestListRefresh();
 	}
-	DoSelectGraph(lSelection, lShouldOpenFirst ? ESelectInfo::OnMouseClick : ESelectInfo::Direct);
+	const bool lOpenGraph = lShouldOpenFirst && lSelection->Section == EBlueprintDiffSection::Graph
+		&& m_SavedWorkingTab.IsEmpty() && m_SavedDiffTab.IsEmpty();
+	DoSelectGraph(lSelection, lOpenGraph ? ESelectInfo::OnMouseClick : ESelectInfo::Direct);
 }
 
 void SBlueprintDiffEdit::DoBuildRevisionGraph(UEdGraph * aGraph)
@@ -905,13 +1040,10 @@ void SBlueprintDiffEdit::DoSelectGraph(FGraphPtr aGraph, ESelectInfo::Type aSele
 	if (aGraph && aGraph->Section == EBlueprintDiffSection::Graph)
 	{
 		lGraphs = aGraph->Root;
-		if (lSameRootGraph && aGraph->ChangedChildren.Contains(m_DisplayedGraphs))
-			lGraphs = m_DisplayedGraphs;
-		else if (!aGraph->HasRootChanges && !aGraph->ChangedChildren.IsEmpty())
-			lGraphs = aGraph->ChangedChildren[0];
-
 		if (aSelectInfo == ESelectInfo::Direct)
 		{
+			if (lSameRootGraph && aGraph->ChangedChildren.Contains(m_DisplayedGraphs))
+				lGraphs = m_DisplayedGraphs;
 			if (const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin())
 			{
 				if (const FBlueprintGraphPair * const lFocusedPair = FindWorkingGraph(*aGraph, lEditor->GetFocusedGraph()))
@@ -920,7 +1052,7 @@ void SBlueprintDiffEdit::DoSelectGraph(FGraphPtr aGraph, ESelectInfo::Type aSele
 		}
 	}
 
-	FBlueprintGraphDiffs lDiffs;
+	FBlueprintGraphDiffs lDiffs(m_RevisionSourcePackage);
 	const TGuardValue<FBlueprintGraphDiffs *> lCache(m_CurrentGraphDiffs, m_CurrentGraphDiffs ? m_CurrentGraphDiffs : &lDiffs);
 	const bool lChangedPair = lGraphs != m_DisplayedGraphs;
 	DoShowGraphPair(lGraphs, aSelectInfo != ESelectInfo::Direct);
@@ -928,10 +1060,27 @@ void SBlueprintDiffEdit::DoSelectGraph(FGraphPtr aGraph, ESelectInfo::Type aSele
 	if (aGraph && aGraph->Section == EBlueprintDiffSection::Widgets && aSelectInfo != ESelectInfo::Direct
 		&& !m_Changes.IsEmpty())
 	{
-		DoShowWidgetChange(*m_Changes[0], true);
+		DoSelectWorkingWidget(m_Changes[0]->WorkingWidget);
 	}
 	if (lChangedPair)
 		DoFocusFirstChange();
+	if (aSelectInfo != ESelectInfo::Direct)
+	{
+		DoSelectWorkingFunction(aGraph);
+		DoRememberDiffTab();
+	}
+}
+
+void SBlueprintDiffEdit::DoSelectWorkingFunction(FGraphPtr aGraph)
+{
+	const UEdGraph * const lGraph = aGraph ? aGraph->Root.Working.Get() : nullptr;
+	const UBlueprint * const lBlueprint = m_WorkingBlueprint.Get();
+	const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
+	if (m_RebuildingList || !lGraph || !lBlueprint || !lEditor || !lBlueprint->FunctionGraphs.Contains(lGraph))
+		return;
+
+	if (const TSharedPtr<SMyBlueprint> lMyBlueprint = DoGetWorkingMemberList(lEditor.ToSharedRef()))
+		lMyBlueprint->SelectItemByName(lGraph->GetFName(), ESelectInfo::OnMouseClick, NodeSectionID::FUNCTION);
 }
 
 void SBlueprintDiffEdit::DoShowGraphPair(const FBlueprintGraphPair & aPair, bool aOpenWorking)
@@ -974,7 +1123,7 @@ void SBlueprintDiffEdit::DoShowGraphPair(const FBlueprintGraphPair & aPair, bool
 				if (!lWorkingEditor || lWorkingEditor->GetCurrentGraph() != lWorkingGraph || lFocused != lWorkingGraph)
 				{
 					lWorkingEditor = lEditor->OpenGraphAndBringToFront(lWorkingGraph, false);
-					m_LastFocusedWorkingGraph = lEditor->GetFocusedGraph();
+					DoRememberWorkingTab(*lEditor);
 				}
 			}
 		}
@@ -1038,7 +1187,7 @@ void SBlueprintDiffEdit::DoRefreshGraphHighlights()
 	{
 		if (lOldGraph)
 		{
-			FBlueprintGraphDiffs lDiffs;
+			FBlueprintGraphDiffs lDiffs(m_RevisionSourcePackage);
 			const auto & lResults = BlueprintDiffModel::GetGraphDifferences(
 				m_DisplayedGraphs, m_CurrentGraphDiffs ? *m_CurrentGraphDiffs : lDiffs);
 			for (const FBlueprintNodeDifference & lDifference : lResults)
@@ -1085,6 +1234,7 @@ void SBlueprintDiffEdit::DoRefreshGraphHighlights()
 
 void SBlueprintDiffEdit::DoRefreshChanges()
 {
+	const FSlateColor lRemovalColor = FAppStyle::Get().GetSlateColor("SourceControl.Diff.SubtractionColor");
 	FChangePtr lPrevious;
 	if (m_SelectedGraph && m_SelectedGraph->Section != EBlueprintDiffSection::Graph)
 	{
@@ -1098,7 +1248,8 @@ void SBlueprintDiffEdit::DoRefreshChanges()
 		for (const FBlueprintSettingChange & lChange : m_Settings)
 		{
 			m_Changes.Add(MakeShared<FBlueprintDiffChange>(FBlueprintDiffChange{
-				{}, {}, lChange.Label, FSlateColor::UseForeground(), {}, lChange.RevisionValue, lChange.WorkingValue,
+				{}, {}, lChange.Label, lChange.IsRemoval ? lRemovalColor : FSlateColor::UseForeground(), {},
+				lChange.RevisionValue, lChange.WorkingValue,
 				NAME_None, lChange.Target }));
 		}
 	}
@@ -1107,12 +1258,28 @@ void SBlueprintDiffEdit::DoRefreshChanges()
 		for (const FBlueprintWidgetChange & lChange : m_Widgets)
 		{
 			m_Changes.Add(MakeShared<FBlueprintDiffChange>(FBlueprintDiffChange{
-				{}, {}, lChange.Values.Label, FSlateColor::UseForeground(), {}, lChange.Values.RevisionValue,
+				{}, {}, lChange.Values.Label, lChange.Values.IsRemoval ? lRemovalColor : FSlateColor::UseForeground(),
+				{}, lChange.Values.RevisionValue,
 				lChange.Values.WorkingValue, lChange.WorkingWidget }));
 		}
 	}
 	else if (m_SelectedGraph)
 	{
+		enum EChangeGroup { Removed, Added, LinkMoved, Other, NodeMoved, GroupCount };
+		TArray<FChangePtr> lGroups[GroupCount];
+		const auto lGroupForDiff = [](const FDiffSingleResult & aDiff)
+		{
+			if (aDiff.Diff == EDiffType::NODE_MOVED)
+				return NodeMoved;
+			if (aDiff.Diff == EDiffType::PIN_LINKEDTO_NODE || aDiff.Diff == EDiffType::PIN_LINKEDTO_PIN)
+				return LinkMoved;
+			if (aDiff.Category == EDiffType::SUBTRACTION)
+				return Removed;
+			if (aDiff.Category == EDiffType::ADDITION)
+				return Added;
+			return Other;
+		};
+
 		TArray<FBlueprintGraphPair> lChangedGraphs = m_SelectedGraph->ChangedChildren;
 		if (m_SelectedGraph->HasRootChanges)
 			lChangedGraphs.Insert(m_SelectedGraph->Root, 0);
@@ -1125,7 +1292,7 @@ void SBlueprintDiffEdit::DoRefreshChanges()
 			const bool lIsNested = lPair != m_SelectedGraph->Root;
 			if (lOldGraph && lWorkingGraph)
 			{
-				FBlueprintGraphDiffs lDiffs;
+				FBlueprintGraphDiffs lDiffs(m_RevisionSourcePackage);
 				const auto & lResults = BlueprintDiffModel::GetGraphDifferences(
 					lPair, m_CurrentGraphDiffs ? *m_CurrentGraphDiffs : lDiffs);
 				for (const FBlueprintNodeDifference & lDifference : lResults)
@@ -1133,18 +1300,27 @@ void SBlueprintDiffEdit::DoRefreshChanges()
 					const FDiffSingleResult & lResult = lDifference.Display;
 					const FText lLabel = lIsNested ? FText::Format(LOCTEXT("NestedChange", "{0} · {1}"),
 						FText::FromName(lNamedGraph->GetFName()), lResult.DisplayString) : lResult.DisplayString;
-					m_Changes.Add(MakeShared<FBlueprintDiffChange>(FBlueprintDiffChange{
+					lGroups[lGroupForDiff(lResult)].Add(MakeShared<FBlueprintDiffChange>(FBlueprintDiffChange{
 						GetNodeGuid(lOldGraph, lDifference.RevisionNode.Get()), GetNodeGuid(lWorkingGraph, lDifference.WorkingNode.Get()),
-						lLabel, lResult.GetDisplayColor(), lPair }));
+						lLabel, lResult.GetDisplayColor(), lPair, {}, {}, NAME_None, {}, lDifference.LocalVariable, lDifference.Revert }));
 				}
 			}
 
 			if (!lOldGraph || !lWorkingGraph || lOldGraph->GetFName() != lWorkingGraph->GetFName())
 			{
 				const FText lName = FText::FromName(lNamedGraph->GetFName());
-				const FText lLabel = !lOldGraph ? FText::Format(LOCTEXT("GraphAdded", "{0} added"), lName)
-					: !lWorkingGraph ? FText::Format(LOCTEXT("GraphRemoved", "{0} removed"), lName)
-					: FText::Format(LOCTEXT("GraphRenamed", "{0} renamed to {1}"), FText::FromName(lOldGraph->GetFName()), lName);
+				FText lLabel;
+				if (!lOldGraph)
+					lLabel = FText::Format(LOCTEXT("GraphAdded", "{0} added"), lName);
+				else if (!lWorkingGraph)
+					lLabel = FText::Format(LOCTEXT("GraphRemoved", "{0} removed"), lName);
+				else
+				{
+					const FText lFormat = BlueprintDiffFunction::IsFunction(m_WorkingBlueprint.Get(), lWorkingGraph)
+						? LOCTEXT("FunctionRenamed", "Rename function: {0} -> {1}")
+						: LOCTEXT("GraphRenamed", "{0} renamed to {1}");
+					lLabel = FText::Format(lFormat, FText::FromName(lOldGraph->GetFName()), lName);
+				}
 				FGuid lNode;
 				if (!lOldGraph || !lWorkingGraph)
 				{
@@ -1157,10 +1333,15 @@ void SBlueprintDiffEdit::DoRefreshChanges()
 						}
 					}
 				}
-				m_Changes.Add(MakeShared<FBlueprintDiffChange>(FBlueprintDiffChange{
-					lOldGraph ? lNode : FGuid(), lWorkingGraph ? lNode : FGuid(), lLabel, FSlateColor::UseForeground(), lPair }));
+				const EChangeGroup lGroup = !lWorkingGraph ? Removed : !lOldGraph ? Added : Other;
+				lGroups[lGroup].Add(MakeShared<FBlueprintDiffChange>(FBlueprintDiffChange{
+					lOldGraph ? lNode : FGuid(), lWorkingGraph ? lNode : FGuid(), lLabel,
+					lWorkingGraph ? FSlateColor::UseForeground() : lRemovalColor, lPair }));
 			}
 		}
+
+		for (auto & lGroup : lGroups)
+			m_Changes.Append(MoveTemp(lGroup));
 	}
 
 	m_ChangeList->ClearSelection();
@@ -1184,26 +1365,60 @@ void SBlueprintDiffEdit::DoFocusChange(FChangePtr aChange, ESelectInfo::Type aSe
 		return;
 
 	if (m_SelectedGraph->Section == EBlueprintDiffSection::Settings)
-	{
 		DoShowSettingChange(aChange);
-		if (aSelectInfo == ESelectInfo::OnNavigation || aSelectInfo == ESelectInfo::OnKeyPress)
-			DoSelectSettingMember(aChange);
-		return;
+	else if (m_SelectedGraph->Section == EBlueprintDiffSection::Widgets)
+		DoShowWidgetChange(*aChange);
+	else
+	{
+		if (aChange->Graphs != m_DisplayedGraphs || (aChange->Graphs.Working.IsValid() && !m_WorkingGraphEditor.IsValid()))
+			DoShowGraphPair(aChange->Graphs, true);
+		DoCancelPendingFocus();
+		if (aChange->RevisionNode.IsValid() || aChange->WorkingNode.IsValid())
+		{
+			m_PendingFocus = aChange;
+			m_FocusDeadline = FPlatformTime::Seconds() + 2.0;
+			m_FocusHandle = FSlateApplication::Get().OnPostTick().AddSP(this, &SBlueprintDiffEdit::DoApplyPendingFocus);
+		}
 	}
+
+	if (aSelectInfo == ESelectInfo::OnNavigation || aSelectInfo == ESelectInfo::OnKeyPress)
+		DoSelectChangeMember(aChange);
+}
+
+void SBlueprintDiffEdit::DoSelectChangeMember(FChangePtr aChange)
+{
+	if (!aChange || !m_SelectedGraph)
+		return;
 	if (m_SelectedGraph->Section == EBlueprintDiffSection::Widgets)
 	{
-		DoShowWidgetChange(*aChange, aSelectInfo != ESelectInfo::Direct);
+		DoSelectWorkingWidget(aChange->WorkingWidget);
+		return;
+	}
+	if (m_SelectedGraph->Section == EBlueprintDiffSection::Settings)
+	{
+		DoSelectSettingMember(aChange);
 		return;
 	}
 
-	if (aChange->Graphs != m_DisplayedGraphs || (aChange->Graphs.Working.IsValid() && !m_WorkingGraphEditor.IsValid()))
-		DoShowGraphPair(aChange->Graphs, true);
-	DoCancelPendingFocus();
-	if (aChange->RevisionNode.IsValid() || aChange->WorkingNode.IsValid())
+	const UEdGraph * const lGraph = aChange->Graphs.Working.Get();
+	const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
+	if (!aChange->LocalVariable.Variable.IsValid() || aChange->LocalVariable.Category == EDiffType::SUBTRACTION
+		|| !lGraph || !lEditor)
+		return;
+
+	const auto * const lEntry = Cast<UK2Node_FunctionEntry>(FBlueprintEditorUtils::GetEntryNode(lGraph));
+	const FBPVariableDescription * const lVariable = lEntry ? lEntry->LocalVariables.FindByPredicate(
+		[&](const FBPVariableDescription & aVariable) { return aVariable.VarGuid == aChange->LocalVariable.Variable; }) : nullptr;
+	if (!lVariable)
+		return;
+
+	const FName lName = lVariable->VarName;
+	if (const TSharedPtr<SMyBlueprint> lMyBlueprint = DoGetWorkingMemberList(lEditor.ToSharedRef()))
 	{
-		m_PendingFocus = aChange;
-		m_FocusDeadline = FPlatformTime::Seconds() + 2.0;
-		m_FocusHandle = FSlateApplication::Get().OnPostTick().AddSP(this, &SBlueprintDiffEdit::DoApplyPendingFocus);
+		if (lEditor->GetFocusedGraph() != lGraph)
+			DoShowGraphPair(aChange->Graphs, true);
+		if (lEditor->GetFocusedGraph() == lGraph)
+			lMyBlueprint->SelectItemByName(lName, ESelectInfo::OnMouseClick, NodeSectionID::LOCAL_VARIABLE);
 	}
 }
 
@@ -1223,24 +1438,28 @@ void SBlueprintDiffEdit::DoSelectSettingMember(FChangePtr aChange)
 		&& !(lTarget.Kind == EBlueprintSettingKind::ClassDefault && lProperty))
 		return;
 
-	FBlueprintEditor & lNative = static_cast<FBlueprintEditor &>(*lEditor);
-	if (Cast<UWidgetBlueprint>(lBlueprint) && lEditor->GetToolkitFName() == TEXT("WidgetBlueprintEditor")
-		&& lNative.GetCurrentMode() == DESIGNER_MODE)
+	if (const TSharedPtr<SMyBlueprint> lMyBlueprint = DoGetWorkingMemberList(lEditor.ToSharedRef()))
+	{
+		const bool lDispatcher = lTarget.IsDispatcher || (lProperty && lProperty->IsA<FMulticastDelegateProperty>());
+		lMyBlueprint->SelectItemByName(lTarget.Member, ESelectInfo::OnMouseClick,
+			lDispatcher ? NodeSectionID::DELEGATE : NodeSectionID::VARIABLE);
+	}
+}
+
+TSharedPtr<SMyBlueprint> SBlueprintDiffEdit::DoGetWorkingMemberList(const TSharedRef<IBlueprintEditor> & aEditor)
+{
+	FBlueprintEditor & lNative = static_cast<FBlueprintEditor &>(*aEditor);
+	if (lNative.GetToolkitFName() == TEXT("WidgetBlueprintEditor") && lNative.GetCurrentMode() == DESIGNER_MODE)
 	{
 		lNative.SetCurrentMode(GRAPH_MODE);
-		m_LastFocusedWorkingGraph = lEditor->GetFocusedGraph();
+		DoRememberWorkingTab(*aEditor);
 	}
 	const TSharedPtr<FTabManager> lTabs = lNative.GetTabManager();
 	if (!lTabs->FindExistingLiveTab(FBlueprintEditorTabs::MyBlueprintID))
 		lTabs->TryInvokeTab(FBlueprintEditorTabs::MyBlueprintID);
 	if (!lTabs->FindExistingLiveTab(FBlueprintEditorTabs::DetailsID))
 		lTabs->TryInvokeTab(FBlueprintEditorTabs::DetailsID);
-	if (const TSharedPtr<SMyBlueprint> lMyBlueprint = lNative.GetMyBlueprintWidget())
-	{
-		const bool lDispatcher = lTarget.IsDispatcher || (lProperty && lProperty->IsA<FMulticastDelegateProperty>());
-		lMyBlueprint->SelectItemByName(lTarget.Member, ESelectInfo::OnMouseClick,
-			lDispatcher ? NodeSectionID::DELEGATE : NodeSectionID::VARIABLE);
-	}
+	return lNative.GetMyBlueprintWidget();
 }
 
 void SBlueprintDiffEdit::DoShowSettingChange(const FChangePtr & aChange)
@@ -1271,6 +1490,17 @@ void SBlueprintDiffEdit::DoShowSettingChange(const FChangePtr & aChange)
 
 	m_SettingObject = lObject;
 	m_SingleSettingEditor.Reset();
+	if (lTarget.Kind == EBlueprintSettingKind::MemberMetadata || (lTarget.Kind == EBlueprintSettingKind::MemberProperty
+		&& lTarget.Property == GET_MEMBER_NAME_CHECKED(FBPVariableDescription, Category)))
+	{
+		m_SettingComparison = SNew(SBox).Padding(8.0f).VAlign(VAlign_Top)
+		[
+			SNew(STextBlock).Text_Lambda([this] { return m_ActiveSetting ? m_ActiveSetting->Label : FText(); }).AutoWrapText(true)
+		];
+		m_RevisionGraphBox->SetContent(m_SettingComparison.ToSharedRef());
+		return;
+	}
+
 	TSharedPtr<SWidget> lValueEditor;
 	const FProperty * const lProperty = lObject ? FindFProperty<FProperty>(lObject->GetClass(), lPropertyName) : nullptr;
 	if (lProperty && lProperty->HasAnyPropertyFlags(CPF_Edit) && !lProperty->HasAnyPropertyFlags(CPF_EditConst | CPF_DisableEditOnTemplate)
@@ -1409,7 +1639,7 @@ TSharedRef<SWidget> SBlueprintDiffEdit::DoGetWidgetPreview()
 	return m_RevisionWidgetPreview.ToSharedRef();
 }
 
-void SBlueprintDiffEdit::DoShowWidgetChange(const FBlueprintDiffChange & aChange, bool aSelectWidget)
+void SBlueprintDiffEdit::DoShowWidgetChange(const FBlueprintDiffChange & aChange)
 {
 	if (!m_WidgetValuesBox)
 	{
@@ -1425,25 +1655,29 @@ void SBlueprintDiffEdit::DoShowWidgetChange(const FBlueprintDiffChange & aChange
 			]);
 	}
 	m_WidgetValuesBox->SetContent(BuildValueComparison(aChange));
+}
 
-	if (aSelectWidget)
-	{
-		const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
-		UWidgetBlueprint * const lBlueprint = Cast<UWidgetBlueprint>(m_WorkingBlueprint.Get());
-		if (lEditor && lBlueprint && lEditor->GetToolkitFName() == TEXT("WidgetBlueprintEditor"))
-		{
-			FWidgetBlueprintEditor & lWidgetEditor = static_cast<FWidgetBlueprintEditor &>(*lEditor);
-			lWidgetEditor.SetCurrentMode(DESIGNER_MODE);
-			if (UWidget * const lWidget = lBlueprint->WidgetTree ? lBlueprint->WidgetTree->FindWidget(aChange.WorkingWidget) : nullptr)
-				lWidgetEditor.SelectWidgets({ lWidgetEditor.GetReferenceFromTemplate(lWidget) }, false);
-			else
-				lWidgetEditor.SelectWidgets({}, false);
-		}
-	}
+void SBlueprintDiffEdit::DoSelectWorkingWidget(FName aWidget)
+{
+	const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
+	UWidgetBlueprint * const lBlueprint = Cast<UWidgetBlueprint>(m_WorkingBlueprint.Get());
+	if (!lEditor || !lBlueprint || lEditor->GetToolkitFName() != TEXT("WidgetBlueprintEditor"))
+		return;
+
+	FWidgetBlueprintEditor & lWidgetEditor = static_cast<FWidgetBlueprintEditor &>(*lEditor);
+	lWidgetEditor.SetCurrentMode(DESIGNER_MODE);
+	if (UWidget * const lWidget = lBlueprint->WidgetTree ? lBlueprint->WidgetTree->FindWidget(aWidget) : nullptr)
+		lWidgetEditor.SelectWidgets({ lWidgetEditor.GetReferenceFromTemplate(lWidget) }, false);
+	else
+		lWidgetEditor.SelectWidgets({}, false);
 }
 
 void SBlueprintDiffEdit::DoFocusFirstChange()
 {
+	// Automatic focus must not replace a different working editor tab.
+	if (m_DisplayedGraphs.Working.IsValid() && !m_WorkingGraphEditor.IsValid())
+		return;
+
 	const FChangePtr * const lFirst = m_Changes.FindByPredicate([this](const FChangePtr & aChange)
 	{
 		return aChange->Graphs == m_DisplayedGraphs && (aChange->RevisionNode.IsValid() || aChange->WorkingNode.IsValid());
@@ -1541,9 +1775,11 @@ void SBlueprintDiffEdit::DoApplyPaneSize(int32 aSplit, float aFraction)
 
 TSharedRef<ITableRow> SBlueprintDiffEdit::DoBuildGraphRow(FGraphPtr aGraph, const TSharedRef<STableViewBase> & aOwner)
 {
+	const FSlateColor lColor = aGraph->Section == EBlueprintDiffSection::Graph && !aGraph->Root.Working.IsValid()
+		? FAppStyle::Get().GetSlateColor("SourceControl.Diff.SubtractionColor") : FSlateColor::UseForeground();
 	return SNew(STableRow<FGraphPtr>, aOwner)
 	[
-		SNew(STextBlock).Text(aGraph->Label).ToolTipText(aGraph->Label)
+		SNew(STextBlock).Text(aGraph->Label).ToolTipText(aGraph->Label).ColorAndOpacity(lColor)
 	];
 }
 
@@ -1562,29 +1798,64 @@ bool SBlueprintDiffEdit::CanEditBlueprint() const
 		&& !lEditor->GetTabManager()->IsReadOnly() && m_WorkingBlueprint.IsValid();
 }
 
-TSharedPtr<SWidget> SBlueprintDiffEdit::DoBuildSettingMenu()
+TSharedPtr<SWidget> SBlueprintDiffEdit::DoBuildChangeMenu()
 {
 	const TArray<FChangePtr> lSelected = m_ChangeList->GetSelectedItems();
-	if (lSelected.IsEmpty() || lSelected[0]->Setting.Kind == EBlueprintSettingKind::None
-		|| !m_RevisionBlueprint || m_RevisionRequest.IsValid() || !CanEditBlueprint())
+	if (lSelected.IsEmpty() || !m_RevisionBlueprint || m_RevisionRequest.IsValid() || !CanEditBlueprint())
+		return nullptr;
+
+	const FChangePtr & lChange = lSelected[0];
+	const bool lGraphChange = lChange->LocalVariable.CanRevert() || lChange->GraphRevert.Kind != EBlueprintGraphRevertKind::None;
+	if (!lGraphChange && lChange->Setting.Kind == EBlueprintSettingKind::None)
 		return nullptr;
 
 	FMenuBuilder lMenu(true, nullptr);
-	lMenu.AddMenuEntry(LOCTEXT("RevertSettingMenu", "Revert to Compared Revision"),
+	lMenu.AddMenuEntry(lGraphChange ? LOCTEXT("RevertGraphChangeMenu", "Revert This Change")
+			: LOCTEXT("RevertSettingMenu", "Revert to Compared Revision"),
 		LOCTEXT("RevertSettingTip", "Restore this value or member from the displayed revision. You can undo this action."),
-		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SBlueprintDiffEdit::DoRevertSetting,
-			lSelected[0]->Setting, TWeakObjectPtr<UBlueprint>(m_RevisionBlueprint.Get()))));
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SBlueprintDiffEdit::DoRevertChange,
+			lChange, TWeakObjectPtr<UBlueprint>(m_RevisionBlueprint.Get()))));
 	return lMenu.MakeWidget();
 }
 
-void SBlueprintDiffEdit::DoRevertSetting(FBlueprintSettingTarget aSetting, TWeakObjectPtr<UBlueprint> aRevision)
+void SBlueprintDiffEdit::DoRevertChange(FChangePtr aChange, TWeakObjectPtr<UBlueprint> aRevision)
 {
 	if (!aRevision.IsValid() || m_RevisionBlueprint.Get() != aRevision.Get() || m_RevisionRequest.IsValid() || !CanEditBlueprint())
 		return;
 	FText lError;
-	if (!BlueprintDiffModel::RevertSetting(m_WorkingBlueprint.Get(), aRevision.Get(), aSetting, lError))
+	TArray<FBlueprintRevertIssue> lIssues;
+	bool lReverted;
+	if (aChange->LocalVariable.CanRevert())
+		lReverted = BlueprintDiffModel::RevertLocalVariable(m_WorkingBlueprint.Get(), aRevision.Get(), aChange->Graphs,
+			aChange->LocalVariable, lError, lIssues);
+	else if (aChange->GraphRevert.Kind != EBlueprintGraphRevertKind::None)
+		lReverted = BlueprintDiffModel::RevertGraphChange(m_WorkingBlueprint.Get(), aRevision.Get(), aChange->Graphs,
+			aChange->RevisionNode, aChange->WorkingNode, aChange->GraphRevert, lError, lIssues);
+	else
+		lReverted = BlueprintDiffModel::RevertSetting(m_WorkingBlueprint.Get(), aRevision.Get(), aChange->Setting, lError);
+	if (!lReverted)
 	{
-		if (!lError.IsEmpty())
+		if (!lIssues.IsEmpty())
+		{
+			TArray<FText> lDescriptions;
+			for (const FBlueprintRevertIssue & lIssue : lIssues)
+				lDescriptions.Add(lIssue.Description);
+
+			const FText lReport = FText::Format(LOCTEXT("RevertBlockedByGraph",
+				"Resolve these issues before reverting this change.\n\n{0}\n\nOpen the first issue in the working Blueprint?"),
+				FText::Join(FText::FromString(TEXT("\n\n")), lDescriptions));
+			if (FMessageDialog::Open(EAppMsgType::YesNo, lReport) == EAppReturnType::Yes)
+			{
+				UEdGraphNode * const lNode = lIssues[0].Node.Get();
+				const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
+				if (lNode && lEditor)
+				{
+					if (const TSharedPtr<SGraphEditor> lGraph = lEditor->OpenGraphAndBringToFront(lNode->GetGraph(), false))
+						lGraph->JumpToNode(lNode);
+				}
+			}
+		}
+		else if (!lError.IsEmpty())
 			FMessageDialog::Open(EAppMsgType::Ok, lError);
 		return;
 	}
@@ -1725,11 +1996,18 @@ void SBlueprintDiffEdit::Tick(const FGeometry & aGeometry, double aTime, float a
 	}
 
 	const TSharedPtr<IBlueprintEditor> lEditor = m_Editor.Pin();
-	UEdGraph * const lFocusedGraph = lEditor ? lEditor->GetFocusedGraph() : nullptr;
-	if (m_LastFocusedWorkingGraph.Get() == lFocusedGraph)
+	const FName lMode = lEditor ? lEditor->GetCurrentMode() : NAME_None;
+	UEdGraph * const lFocusedGraph = lEditor && lMode != DESIGNER_MODE ? lEditor->GetFocusedGraph() : nullptr;
+	if (m_LastFocusedWorkingGraph.Get() == lFocusedGraph && m_LastWorkingMode == lMode)
 		return;
 
-	m_LastFocusedWorkingGraph = lFocusedGraph;
+	if (lEditor)
+		DoRememberWorkingTab(*lEditor);
+	else
+	{
+		m_LastFocusedWorkingGraph.Reset();
+		m_LastWorkingMode = NAME_None;
+	}
 	for (const FGraphPtr & lRow : m_Graphs)
 	{
 		if (const FBlueprintGraphPair * const lPair = FindWorkingGraph(*lRow, lFocusedGraph))
@@ -1744,6 +2022,7 @@ void SBlueprintDiffEdit::Tick(const FGeometry & aGeometry, double aTime, float a
 				DoShowGraphPair(*lPair, false);
 				DoFocusFirstChange();
 			}
+			DoRememberDiffTab();
 			return;
 		}
 	}

@@ -159,6 +159,7 @@ private:
 		[
 			SNew(SBlueprintDiffChanges)
 			.ContextFilename(FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()))
+			.OnOpenBlueprint(FBlueprintDiffOpenAsset::CreateLambda([this](const FAssetData & aAsset) { DoOpen(aAsset); }))
 			.OnBeforeReload(FBlueprintDiffBeforeReload::CreateRaw(this, &FBlueprintDiffEditModule::DoCloseAffectedPanels))
 		];
 		m_ChangesTab = lTab;

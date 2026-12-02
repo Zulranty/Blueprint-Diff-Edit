@@ -39,13 +39,19 @@ Copy `BlueprintDiffEdit.uplugin` and the `Source/` directory into `<Project>/Plu
 In **Blueprint Settings**, selecting a variable or event dispatcher also selects it in the working editor's **My Blueprint** panel. Edit the working default directly below the change list. Right-click a setting and choose **Revert to Compared Revision** to restore it. The action supports Undo. A struct or collection is restored as one property.
 5. Right-click a changed top-level function and select **Revert Function to Compared Revision**. Revert blocks cases that would change other graphs or leave unresolved calls. Use Undo to reverse a revert and Save to write the working Blueprint.
 
-In a Widget Blueprint, **Diff & Edit** is available in Designer and Graph. Select **Widgets** to inspect the hierarchy, properties and layout slots. The historical preview uses the available inherited layout and the revision's named-slot overrides. Selecting a widget that still exists locates it in the working Designer.
+Selecting a function in the diff also selects it in **My Blueprint → Functions**. The change list shows previous and current values for function flags, settings such as **Category**, **Description** and **Field Notify**, and custom metadata. It also shows changes to signature parameters, including their types, defaults and order. The **Compiled** label identifies flag changes found in the generated functions stored with both revisions.
+
+**Diff & Edit** shares pane sizes and the **All**, **Staged**, or **Working** filter across the project. It remembers the active graph tab and selected comparison row for each Blueprint.
+
+In a Widget Blueprint, opening **Diff & Edit** switches the working editor to **Graph**. Select **Widgets** to inspect the hierarchy, properties and layout slots. The historical preview uses the available inherited layout and the revision's named-slot overrides. Selecting a widget that still exists locates it in the working Designer.
 
 ## Browse changed files
 
-Open **Tools → Revision Control → Git Changes** in the Level Editor. The list shows `.uasset` and C/C++ changes in the current project's Content, Source and Plugins folders. Use **All**, **Staged**, or **Working**, and search by file name or path. Resize or hide the filter sidebar. Double-click a row to open the file. The diff shows the same list below the changed functions and highlights its current asset. Double-clicking a Blueprint there opens its editable diff.
+Open **Tools → Revision Control → Git Changes** in the Level Editor. The list groups `.uasset` and C/C++ changes from the current project's Content, Source and Plugins folders. Use **All**, **Staged**, or **Working**, and search by file name or path. Resize or hide the filter sidebar. Click the plus icon to stage a file's saved working changes. Double-click a Blueprint to open **Diff & Edit** with its saved pane sizes. Other files open in their usual editor. The diff shows the project changes below the changed functions and highlights its current asset.
 
 Right-click an asset and select **Browse to Asset** to highlight the asset in the Content Browser. **Stage File** stages the selected file's saved changes. **Revert File to HEAD** discards its staged and working changes after confirmation. The menu offers a separate removal action for untracked files.
+
+In **Diff & Edit**, use **Stage** next to the revision selector to stage saved changes to the open Blueprint.
 
 ## Compare materials
 

@@ -2,6 +2,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Async/Async.h"
+#include "Containers/Ticker.h"
 #include "ContentBrowserModule.h"
 #include "Editor.h"
 #include "Engine/Blueprint.h"
@@ -20,9 +21,11 @@
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
+#include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Input/SSegmentedControl.h"
+#include "Widgets/Layout/SSeparator.h"
 #include "Widgets/Layout/SSplitter.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SNullWidget.h"
@@ -37,6 +40,7 @@ namespace
 	constexpr TCHAR LAYOUT_SECTION[] = TEXT("BlueprintDiffEdit.Layout");
 	constexpr TCHAR FILTER_WIDTH[] = TEXT("GitChangesFiltersWidth");
 	constexpr TCHAR FILTER_VISIBLE[] = TEXT("GitChangesFiltersVisible");
+	constexpr TCHAR COMPACT_FILTER[] = TEXT("ChangedFilesFilter");
 
 	bool MapPackageDirectory(const FString & aFilename, FString aDirectory, const FString & aMount, FString & aPackage)
 	{
@@ -113,26 +117,52 @@ namespace
 		using FFilePtr = TSharedPtr<const FBlueprintDiffProjectFile>;
 		SLATE_BEGIN_ARGS(SBlueprintDiffFileRow) {}
 			SLATE_ARGUMENT(FFilePtr, File)
+			SLATE_ARGUMENT(TSharedPtr<SButton>, StageButton)
+			SLATE_ATTRIBUTE(EVisibility, DividerVisibility)
 		SLATE_END_ARGS()
 
 		void Construct(const FArguments & aArgs, const TSharedRef<STableViewBase> & aOwner)
 		{
 			m_File = aArgs._File;
+			m_StageButton = aArgs._StageButton;
+			m_DividerVisibility = aArgs._DividerVisibility;
 			SMultiColumnTableRow<FFilePtr>::Construct(FTableRowArgs()
 				.Padding(FMargin(6, 4)).ToolTipText(FText::FromString(m_File->Path)), aOwner);
 		}
 
 		virtual TSharedRef<SWidget> GenerateWidgetForColumn(const FName & aColumn) override
 		{
+			if (aColumn == TEXT("Stage"))
+				return m_StageButton.ToSharedRef();
 			const FText lText = aColumn == TEXT("State") ? DescribeStatus(*m_File)
 				: FText::FromString(aColumn == TEXT("Name") ? FPaths::GetCleanFilename(m_File->Path) : m_File->Path);
 			return SNew(STextBlock).Text(lText).OverflowPolicy(ETextOverflowPolicy::Ellipsis);
 		}
 
+	protected:
+		virtual void ConstructChildren(ETableViewMode::Type aMode, const TAttribute<FMargin> & aPadding,
+			const TSharedRef<SWidget> & aColumns) override
+		{
+			FSuperRowType::ConstructChildren(aMode, aPadding,
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					SNew(SSeparator).Thickness(1.0f).Visibility(m_DividerVisibility)
+				]
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					aColumns
+				]);
+		}
+
 	private:
 		FFilePtr m_File;
+		TSharedPtr<SButton> m_StageButton;
+		TAttribute<EVisibility> m_DividerVisibility;
 	};
 }
+
+TMulticastDelegate<void(SBlueprintDiffChanges::EFilter)> SBlueprintDiffChanges::s_CompactFilterChanged;
 
 void SBlueprintDiffChanges::Construct(const FArguments & aArgs)
 {
@@ -143,7 +173,16 @@ void SBlueprintDiffChanges::Construct(const FArguments & aArgs)
 
 	TSharedPtr<SHeaderRow> lHeader;
 	float lFilterWidth = 0.19f;
-	if (!m_Compact)
+	if (m_Compact)
+	{
+		int32 lSavedFilter = 0;
+		if (GConfig->GetInt(LAYOUT_SECTION, COMPACT_FILTER, lSavedFilter, GEditorPerProjectIni)
+			&& lSavedFilter >= static_cast<int32>(EFilter::All) && lSavedFilter <= static_cast<int32>(EFilter::Staged))
+		{
+			m_Filter = static_cast<EFilter>(lSavedFilter);
+		}
+	}
+	else
 	{
 		GConfig->GetBool(LAYOUT_SECTION, FILTER_VISIBLE, m_ShowFilters, GEditorPerProjectIni);
 		float lSavedWidth = 0.0f;
@@ -151,6 +190,7 @@ void SBlueprintDiffChanges::Construct(const FArguments & aArgs)
 			&& FMath::IsFinite(lSavedWidth) && lSavedWidth > 0.0f && lSavedWidth < 1.0f)
 			lFilterWidth = lSavedWidth;
 		lHeader = SNew(SHeaderRow)
+			+ SHeaderRow::Column("Stage").FixedWidth(28.0f).HAlignCell(HAlign_Center)
 			+ SHeaderRow::Column("Name").DefaultLabel(LOCTEXT("FileColumn", "File")).FillWidth(0.28f)
 			+ SHeaderRow::Column("Path").DefaultLabel(LOCTEXT("PathColumn", "Repository path")).FillWidth(0.57f)
 			+ SHeaderRow::Column("State").DefaultLabel(LOCTEXT("StateColumn", "State")).FillWidth(0.15f);
@@ -207,7 +247,10 @@ void SBlueprintDiffChanges::Construct(const FArguments & aArgs)
 			.ColorAndOpacity(FSlateColor::UseSubduedForeground()).AutoWrapText(true)
 		];
 	if (m_Compact)
+	{
 		ChildSlot.AttachWidget(lContent);
+		s_CompactFilterChanged.AddSP(this, &SBlueprintDiffChanges::DoApplyFilter);
+	}
 	else
 	{
 		ChildSlot
@@ -237,10 +280,32 @@ TSharedRef<SWidget> SBlueprintDiffChanges::DoBuildFilters(int32 aSegmentsPerLine
 	return SNew(SSegmentedControl<EFilter>)
 		.MaxSegmentsPerLine(aSegmentsPerLine)
 		.Value_Lambda([this] { return m_Filter; })
-		.OnValueChanged_Lambda([this](EFilter aFilter) { m_Filter = aFilter; DoFilter(); })
+		.OnValueChanged(this, &SBlueprintDiffChanges::DoSelectFilter)
 		+ SSegmentedControl<EFilter>::Slot(EFilter::All).Text(LOCTEXT("All", "All"))
 		+ SSegmentedControl<EFilter>::Slot(EFilter::Staged).Text(LOCTEXT("FilterStaged", "Staged"))
 		+ SSegmentedControl<EFilter>::Slot(EFilter::Working).Text(LOCTEXT("FilterWorking", "Working"));
+}
+
+void SBlueprintDiffChanges::DoSelectFilter(EFilter aFilter)
+{
+	if (m_Filter == aFilter)
+		return;
+	DoApplyFilter(aFilter);
+	if (m_Compact)
+	{
+		GConfig->SetInt(LAYOUT_SECTION, COMPACT_FILTER, static_cast<int32>(aFilter), GEditorPerProjectIni);
+		GConfig->Flush(false, GEditorPerProjectIni);
+		s_CompactFilterChanged.Broadcast(aFilter);
+	}
+}
+
+void SBlueprintDiffChanges::DoApplyFilter(EFilter aFilter)
+{
+	if (m_Filter != aFilter)
+	{
+		m_Filter = aFilter;
+		DoFilter();
+	}
 }
 
 void SBlueprintDiffChanges::DoSaveFilterWidth()
@@ -266,6 +331,10 @@ FReply SBlueprintDiffChanges::DoToggleFilters()
 
 SBlueprintDiffChanges::~SBlueprintDiffChanges()
 {
+	if (m_AdvanceTicker.IsValid())
+		FTSTicker::RemoveTicker(m_AdvanceTicker);
+	if (m_Compact)
+		s_CompactFilterChanged.RemoveAll(this);
 	if (m_CancelRequest)
 		m_CancelRequest->Store(true);
 }
@@ -278,6 +347,8 @@ void SBlueprintDiffChanges::Tick(const FGeometry & aGeometry, double aTime, floa
 		if (!m_StageRequest.IsReady())
 			return;
 		m_Error = m_StageRequest.Consume();
+		if (!m_Error.IsEmpty())
+			m_AdvanceAfterStage.Reset();
 		DoRestartRefresh();
 	}
 	if (m_Request.IsValid())
@@ -298,6 +369,14 @@ void SBlueprintDiffChanges::Tick(const FGeometry & aGeometry, double aTime, floa
 			for (FBlueprintDiffProjectFile & lFile : lResult.Files)
 				m_Files.Add(MakeShared<const FBlueprintDiffProjectFile>(MoveTemp(lFile)));
 			DoFilter();
+		}
+		if (!m_RefreshError.IsEmpty())
+			m_AdvanceAfterStage.Reset();
+		else if (m_AdvanceAfterStage && !m_AdvanceTicker.IsValid())
+		{
+			// Opening an asset changes the window menu and tab tree. Let Slate finish this pass first.
+			m_AdvanceTicker = FTSTicker::GetCoreTicker().AddTicker(
+				FTickerDelegate::CreateSP(this, &SBlueprintDiffChanges::DoAdvanceAfterStage));
 		}
 	}
 	if (FPlatformTime::Seconds() >= m_NextRefresh)
@@ -342,13 +421,23 @@ void SBlueprintDiffChanges::DoFilter()
 	const TArray<FFilePtr> lSelected = m_List->GetSelectedItems();
 	const FFilePtr lSelection = lSelected.IsEmpty() ? nullptr : lSelected[0];
 	m_VisibleFiles.Reset();
+	m_CurrentFile.Reset();
+	TArray<FFilePtr> lSourceFiles;
 	for (const FFilePtr & lFile : m_Files)
 	{
+		if (!m_CurrentFile && IsCurrentAsset(*lFile))
+			m_CurrentFile = lFile;
 		if ((m_Filter == EFilter::Working && !lFile->IsWorking()) || (m_Filter == EFilter::Staged && !lFile->IsStaged()))
 			continue;
-		if (m_Search.IsEmpty() || lFile->Path.Contains(m_Search) || lFile->OriginalPath.Contains(m_Search))
+		if (!m_Search.IsEmpty() && !lFile->Path.Contains(m_Search) && !lFile->OriginalPath.Contains(m_Search))
+			continue;
+		if (!m_Compact && !BlueprintDiffGit::IsAssetFile(lFile->Filename))
+			lSourceFiles.Add(lFile);
+		else
 			m_VisibleFiles.Add(lFile);
 	}
+	m_FirstSourceFile = !m_VisibleFiles.IsEmpty() && !lSourceFiles.IsEmpty() ? lSourceFiles[0] : nullptr;
+	m_VisibleFiles.Append(MoveTemp(lSourceFiles));
 	m_List->RequestListRefresh();
 	if (lSelection)
 	{
@@ -359,10 +448,10 @@ void SBlueprintDiffChanges::DoFilter()
 			return;
 		}
 	}
-	if (const FFilePtr * lCurrent = m_VisibleFiles.FindByPredicate([this](const FFilePtr & aFile) { return IsCurrentAsset(*aFile); }))
+	if (m_CurrentFile && m_VisibleFiles.Contains(m_CurrentFile))
 	{
-		m_List->SetSelection(*lCurrent);
-		m_List->RequestScrollIntoView(*lCurrent);
+		m_List->SetSelection(m_CurrentFile);
+		m_List->RequestScrollIntoView(m_CurrentFile);
 	}
 	else
 		m_List->ClearSelection();
@@ -384,7 +473,12 @@ FText SBlueprintDiffChanges::DoGetStatus() const
 TSharedRef<ITableRow> SBlueprintDiffChanges::DoBuildRow(FFilePtr aFile, const TSharedRef<STableViewBase> & aOwner)
 {
 	if (!m_Compact)
-		return SNew(SBlueprintDiffFileRow, aOwner).File(aFile);
+	{
+		return SNew(SBlueprintDiffFileRow, aOwner)
+			.File(aFile)
+			.StageButton(DoBuildStageButton(aFile))
+			.DividerVisibility(this, &SBlueprintDiffChanges::GetDividerVisibility, aFile);
+	}
 	return SNew(STableRow<FFilePtr>, aOwner).Padding(FMargin(6, 4)).ToolTipText(FText::FromString(aFile->Path))
 	[
 		SNew(SVerticalBox)
@@ -401,6 +495,29 @@ TSharedRef<ITableRow> SBlueprintDiffChanges::DoBuildRow(FFilePtr aFile, const TS
 			.ColorAndOpacity(FSlateColor::UseSubduedForeground()).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
 		]
 	];
+}
+
+TSharedRef<SButton> SBlueprintDiffChanges::DoBuildStageButton(FFilePtr aFile)
+{
+	return SNew(SButton)
+		.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+		.ContentPadding(FMargin(5.0f, 2.0f))
+		.ToolTipText(LOCTEXT("StageFileTip", "Add the saved working changes for the selected file to the Git index."))
+		.Visibility(aFile->IsWorking() && !aFile->IsConflicted() ? EVisibility::Visible : EVisibility::Collapsed)
+		.IsEnabled(this, &SBlueprintDiffChanges::CanStage, aFile)
+		.OnClicked(FOnClicked::CreateSPLambda(this, [this, aFile]
+		{
+			DoStage(aFile);
+			return FReply::Handled();
+		}))
+		[
+			SNew(SImage).Image(FAppStyle::GetBrush("Plus")).ColorAndOpacity(FSlateColor::UseForeground())
+		];
+}
+
+EVisibility SBlueprintDiffChanges::GetDividerVisibility(FFilePtr aFile) const
+{
+	return aFile == m_FirstSourceFile ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
 }
 
 void SBlueprintDiffChanges::DoOpen(FFilePtr aFile)
@@ -429,6 +546,40 @@ void SBlueprintDiffChanges::DoOpen(FFilePtr aFile)
 		m_OnOpenBlueprint.Execute(lAsset);
 	else if (!GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(lObject))
 		m_Error = LOCTEXT("EditorFailed", "The asset editor could not open this file.");
+}
+
+bool SBlueprintDiffChanges::DoAdvanceAfterStage(float)
+{
+	m_AdvanceTicker.Reset();
+	if (const FFilePtr lStagedFile = MoveTemp(m_AdvanceAfterStage))
+		DoOpenNextWorkingFile(*lStagedFile);
+	return false;
+}
+
+void SBlueprintDiffChanges::DoOpenNextWorkingFile(const FBlueprintDiffProjectFile & aStagedFile)
+{
+	FFilePtr lNext;
+	for (const FFilePtr & lFile : m_Files)
+	{
+		if (!lFile->IsWorking() || FPaths::IsSamePath(lFile->Filename, aStagedFile.Filename)
+			|| !FPaths::FileExists(lFile->Filename))
+			continue;
+		if (!lNext)
+			lNext = lFile;
+		if (lFile->Filename.Compare(aStagedFile.Filename, ESearchCase::IgnoreCase) > 0)
+		{
+			lNext = lFile;
+			break;
+		}
+	}
+	if (!lNext)
+		return;
+	if (m_VisibleFiles.Contains(lNext))
+	{
+		m_List->SetSelection(lNext);
+		m_List->RequestScrollIntoView(lNext);
+	}
+	DoOpen(lNext);
 }
 
 TSharedPtr<SWidget> SBlueprintDiffChanges::DoBuildMenu()
@@ -470,9 +621,24 @@ void SBlueprintDiffChanges::DoBrowse(FFilePtr aFile)
 		m_Error = LOCTEXT("AssetNotFound", "The file could not be loaded as an Unreal asset.");
 }
 
+bool SBlueprintDiffChanges::CanStageCurrentFile() const
+{
+	return m_CurrentFile && CanStage(m_CurrentFile);
+}
+
+FReply SBlueprintDiffChanges::StageCurrentFile()
+{
+	if (CanStageCurrentFile())
+	{
+		DoStage(m_CurrentFile);
+		m_AdvanceAfterStage = m_CurrentFile;
+	}
+	return FReply::Handled();
+}
+
 bool SBlueprintDiffChanges::CanStage(FFilePtr aFile) const
 {
-	return !m_StageRequest.IsValid() && aFile->IsWorking() && !aFile->IsConflicted();
+	return !m_StageRequest.IsValid() && !m_AdvanceAfterStage && aFile->IsWorking() && !aFile->IsConflicted();
 }
 
 void SBlueprintDiffChanges::DoStage(FFilePtr aFile)
