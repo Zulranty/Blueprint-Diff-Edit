@@ -1272,6 +1272,15 @@ TArray<FBlueprintGraphChange> BlueprintDiffModel::FindChangedGraphs(const UBluep
 	return lChanges;
 }
 
+TArray<FBlueprintSettingChange> BlueprintDiffModel::FindChangedProperties(const UObject & aRevision, const UObject & aWorking,
+	const FText & aLabel)
+{
+	TArray<FBlueprintSettingChange> lChanges;
+	AddPropertyChanges(lChanges, aLabel, aRevision.GetClass(), &aRevision, aRevision.GetPackage(),
+		aWorking.GetClass(), &aWorking, aWorking.GetPackage());
+	return lChanges;
+}
+
 TArray<FBlueprintWidgetChange> BlueprintDiffModel::FindChangedWidgets(
 	const UWidgetBlueprint * aRevision, const UWidgetBlueprint * aWorking)
 {

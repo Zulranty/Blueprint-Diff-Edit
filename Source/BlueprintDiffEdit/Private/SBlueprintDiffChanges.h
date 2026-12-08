@@ -6,11 +6,10 @@
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Views/SListView.h"
 
-struct FAssetData;
 class SButton;
 class SSplitter;
 
-DECLARE_DELEGATE_OneParam(FBlueprintDiffOpenAsset, const FAssetData &);
+DECLARE_DELEGATE_RetVal_OneParam(bool, FBlueprintDiffOpenAsset, UObject *);
 DECLARE_DELEGATE_OneParam(FBlueprintDiffBeforeReload, const TArray<FString> &);
 
 class SBlueprintDiffChanges final : public SCompoundWidget
@@ -19,7 +18,7 @@ public:
 	SLATE_BEGIN_ARGS(SBlueprintDiffChanges) : _Compact(false) {}
 		SLATE_ARGUMENT(FString, ContextFilename)
 		SLATE_ARGUMENT(bool, Compact)
-		SLATE_EVENT(FBlueprintDiffOpenAsset, OnOpenBlueprint)
+		SLATE_EVENT(FBlueprintDiffOpenAsset, OnOpenAsset)
 		SLATE_EVENT(FBlueprintDiffBeforeReload, OnBeforeReload)
 	SLATE_END_ARGS()
 
@@ -79,7 +78,7 @@ private:
 	FFilePtr m_FirstSourceFile;
 	TSharedPtr<SListView<FFilePtr>> m_List;
 	TSharedPtr<SSplitter> m_FilterSplitter;
-	FBlueprintDiffOpenAsset m_OnOpenBlueprint;
+	FBlueprintDiffOpenAsset m_OnOpenAsset;
 	FBlueprintDiffBeforeReload m_OnBeforeReload;
 	static TMulticastDelegate<void(EFilter)> s_CompactFilterChanged;
 };

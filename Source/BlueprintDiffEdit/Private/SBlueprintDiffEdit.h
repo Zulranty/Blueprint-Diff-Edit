@@ -1,9 +1,9 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Blueprint/UserWidget.h"
 #include "BlueprintDiffGit.h"
 #include "Async/Future.h"
-#include "Blueprint/WidgetTree.h"
 #include "BlueprintDiffModel.h"
 #include "Containers/StaticArray.h"
 #include "DiffResults.h"
@@ -14,6 +14,7 @@
 #include "Widgets/Views/SListView.h"
 
 class IBlueprintEditor;
+class IMaterialEditor;
 class ISinglePropertyView;
 class ISourceControlRevision;
 class SBox;
@@ -23,6 +24,7 @@ class SMyBlueprint;
 class SSplitter;
 class UBlueprint;
 class UEdGraph;
+class UMaterialInterface;
 class UPackage;
 struct FBlueprintDiffRevision;
 struct FBlueprintDiffSnapshot;
@@ -53,18 +55,21 @@ struct FBlueprintDiffChange
 	FBlueprintSettingTarget Setting;
 	FBlueprintLocalVariableTarget LocalVariable;
 	FBlueprintGraphRevertTarget GraphRevert;
+	FText Tooltip;
 };
 
 class SBlueprintDiffEdit final : public SCompoundWidget
 {
 public:
 	SLATE_BEGIN_ARGS(SBlueprintDiffEdit) {}
-		SLATE_EVENT(FBlueprintDiffOpenAsset, OnOpenBlueprint)
+		SLATE_EVENT(FBlueprintDiffOpenAsset, OnOpenAsset)
 		SLATE_EVENT(FBlueprintDiffBeforeReload, OnBeforeReload)
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments & aArgs, const TSharedRef<IBlueprintEditor> & aEditor,
 		const TSharedRef<SDockTab> & aHostTab, UBlueprint * aBlueprint);
+	void Construct(const FArguments & aArgs, const TSharedRef<IMaterialEditor> & aEditor,
+		const TSharedRef<SDockTab> & aHostTab, UMaterialInterface * aMaterial);
 	~SBlueprintDiffEdit();
 
 	bool IsHostedBy(const SDockTab * aTab) const;
@@ -76,6 +81,7 @@ public:
 private:
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FBlueprintDiffToolbarTests;
+	friend class FMaterialDiffTests;
 #endif
 
 	enum EPaneSplit : uint8
@@ -91,6 +97,7 @@ private:
 	using FChangePtr = TSharedPtr<FBlueprintDiffChange>;
 	using FRevisionPtr = TSharedPtr<const FBlueprintDiffRevision>;
 
+	void DoConstruct(const FArguments & aArgs, const TSharedRef<SDockTab> & aHostTab, UObject & aAsset);
 	void DoUpdateHistory(bool aForce = false);
 	void DoStartProviderHistory();
 	void DoStartGitHistory();
@@ -116,13 +123,13 @@ private:
 	void DoSelectChangeMember(FChangePtr aChange);
 	void DoSelectSettingMember(FChangePtr aChange);
 	void DoShowSettingChange(const FChangePtr & aChange);
+	void DoClearSettingComparison();
+	TSharedRef<SWidget> DoBuildRevisionWidgetPreview();
 	TSharedPtr<SWidget> DoBuildChangeMenu();
 	void DoRevertChange(FChangePtr aChange, TWeakObjectPtr<UBlueprint> aRevision);
 	bool CanEditBlueprint() const;
 	void DoFocusFirstChange();
-	void DoShowWidgetChange(const FBlueprintDiffChange & aChange);
 	void DoSelectWorkingWidget(FName aWidget);
-	TSharedRef<SWidget> DoGetWidgetPreview();
 	void DoApplyPendingFocus(float aDeltaTime);
 	void DoCancelPendingFocus();
 	void DoSavePaneSize(EPaneSplit aSplit);
@@ -138,6 +145,8 @@ private:
 	void DoSetGraphLock(const TSharedPtr<SGraphEditor> & aWorking);
 	void DoSetWorkingGraphEditor(const TSharedPtr<SGraphEditor> & aWorking);
 	void DoRefreshGraphHighlights();
+	const TArray<FBlueprintNodeDifference> & DoGetGraphDifferences(const FBlueprintGraphPair & aPair);
+	UEdGraph * DoGetActiveMaterialGraph() const;
 	TSharedRef<ITableRow> DoBuildGraphRow(FGraphPtr aGraph, const TSharedRef<STableViewBase> & aOwner);
 	TSharedRef<ITableRow> DoBuildChangeRow(FChangePtr aChange, const TSharedRef<STableViewBase> & aOwner);
 	TSharedPtr<SWidget> DoBuildGraphMenu();
@@ -153,6 +162,7 @@ private:
 	void DoQueueRefresh();
 
 	TWeakPtr<IBlueprintEditor> m_Editor;
+	TWeakPtr<IMaterialEditor> m_MaterialEditor;
 	TWeakPtr<SDockTab> m_HostTab;
 	TSharedPtr<SWidget> m_OriginalContent;
 	TSharedPtr<SBox> m_WorkingEditorBox;
@@ -161,8 +171,8 @@ private:
 	FDelegateHandle m_FocusHandle;
 	double m_FocusDeadline = 0.0;
 	bool m_FocusPanelsReady = false;
-	TWeakObjectPtr<UBlueprint> m_WorkingBlueprint;
-	TStrongObjectPtr<UBlueprint> m_RevisionBlueprint;
+	TWeakObjectPtr<UObject> m_WorkingAsset;
+	TStrongObjectPtr<UObject> m_RevisionAsset;
 	FName m_RevisionSourcePackage;
 	TArray<FRevisionPtr> m_Revisions;
 	FRevisionPtr m_Revision;
@@ -189,10 +199,7 @@ private:
 	TSharedPtr<SWidget> m_SettingComparison;
 	TSharedPtr<ISinglePropertyView> m_SingleSettingEditor;
 	TArray<FBlueprintWidgetChange> m_Widgets;
-	TStrongObjectPtr<UWidgetTree> m_RevisionWidgetTree;
-	TArray<TStrongObjectPtr<UWidgetTree>> m_RevisionSlotTrees;
-	TSharedPtr<SWidget> m_RevisionWidgetPreview;
-	TSharedPtr<SBox> m_WidgetValuesBox;
+	TStrongObjectPtr<UUserWidget> m_RevisionWidgetInstance;
 	FBlueprintGraphPair m_DisplayedGraphs;
 	FGraphPtr m_SelectedGraph;
 	TSharedPtr<SListView<FGraphPtr>> m_GraphList;
@@ -214,5 +221,6 @@ private:
 	FDelegateHandle m_GraphChangedHandle;
 	double m_RefreshAt = 0.0;
 	bool m_RebuildingList = false;
+	FBlueprintGraphDiffs m_MaterialGraphDiffs;
 	FBlueprintGraphDiffs * m_CurrentGraphDiffs = nullptr;
 };

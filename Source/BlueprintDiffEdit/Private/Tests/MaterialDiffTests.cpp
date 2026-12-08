@@ -1,10 +1,11 @@
-#include "SMaterialDiffEdit.h"
+#include "SBlueprintDiffEdit.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "BlueprintDiffGraphPanel.h"
 #include "Editor.h"
 #include "Framework/Commands/UICommandList.h"
+#include "Framework/Docking/TabManager.h"
 #include "GraphEditor.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -20,11 +21,15 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Subsystems/AssetEditorSubsystem.h"
+#include "ToolMenus.h"
+#include "Toolkits/AssetEditorToolkitMenuContext.h"
+#include "Toolkits/ToolkitManager.h"
 #include "SGraphPanel.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #include "UObject/UnrealType.h"
 #include "Widgets/Docking/SDockTab.h"
+#include "Widgets/Layout/SSplitter.h"
 
 BEGIN_DEFINE_SPEC(FMaterialDiffTests, "BlueprintDiffEdit.Material",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -32,7 +37,39 @@ END_DEFINE_SPEC(FMaterialDiffTests)
 
 namespace
 {
-	void CloseMaterialFixture(const TSharedPtr<SMaterialDiffEdit> & aDiff, UMaterialInterface * aMaterial)
+	TSharedPtr<SBlueprintDiffEdit> OpenMaterialFixture(FAutomationTestBase & aTest, UMaterialInterface * aMaterial)
+	{
+		auto * const lSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+		if (!aTest.TestTrue(TEXT("The native material editor opens"), lSubsystem->OpenEditorForAsset(aMaterial)))
+			return nullptr;
+
+		const TSharedPtr<IToolkit> lToolkit = FToolkitManager::Get().FindEditorForAsset(aMaterial);
+		if (!aTest.TestTrue(TEXT("The native material toolkit is registered"), lToolkit.IsValid()))
+			return nullptr;
+		const TSharedPtr<IMaterialEditor> lEditor = StaticCastSharedPtr<IMaterialEditor>(lToolkit);
+		const TSharedPtr<SDockTab> lHost = lEditor->GetTabManager()->GetOwnerTab();
+		if (!aTest.TestNotNull(TEXT("The native material toolkit has a host tab"), lHost.Get()))
+			return nullptr;
+
+		UAssetEditorToolkitMenuContext * const lContext = NewObject<UAssetEditorToolkitMenuContext>();
+		lContext->Toolkit = lEditor;
+		const FName lMenuName = aMaterial->IsA<UMaterial>()
+			? FName(TEXT("AssetEditor.MaterialEditor.ToolBar")) : FName(TEXT("AssetEditor.MaterialInstanceEditor.ToolBar"));
+		const FToolMenuContext lMenuContext(lContext);
+		UToolMenu * const lMenu = UToolMenus::Get()->GenerateMenu(lMenuName, lMenuContext);
+		FToolMenuSection * const lSection = lMenu ? lMenu->FindSection(TEXT("BlueprintDiffEdit")) : nullptr;
+		FToolMenuEntry * const lButton = lSection ? lSection->FindEntry(TEXT("BlueprintDiffEditToolbarButton")) : nullptr;
+		if (!aTest.TestTrue(TEXT("The toolbar exposes the shared Diff & Edit action"),
+			lButton && lButton->Label.Get().ToString() == TEXT("Diff & Edit") && lButton->TryExecuteToolUIAction(lMenuContext)))
+			return nullptr;
+
+		if (!aTest.TestEqual(TEXT("The action opens the shared Blueprint comparison widget"), lHost->GetContent()->GetType(),
+			FName(TEXT("SBlueprintDiffEdit"))))
+			return nullptr;
+		return StaticCastSharedRef<SBlueprintDiffEdit>(lHost->GetContent());
+	}
+
+	void CloseMaterialFixture(const TSharedPtr<SBlueprintDiffEdit> & aDiff, UMaterialInterface * aMaterial)
 	{
 		if (aDiff)
 			aDiff->Close();
@@ -78,26 +115,56 @@ void FMaterialDiffTests::Define()
 			return;
 
 		lExpression->R = 0.75f;
-		lExpression->MaterialExpressionEditorX = 256;
 		const auto * lOriginalNode = lExpression->GraphNode.Get();
 		const auto * lOriginalGraph = lMaterial->MaterialGraph.Get();
-		const TSharedPtr<SMaterialDiffEdit> lDiff = SMaterialDiffEdit::Open(lMaterial.Get());
+		const TSharedPtr<SBlueprintDiffEdit> lDiff = OpenMaterialFixture(*this, lMaterial.Get());
 		ON_SCOPE_EXIT { CloseMaterialFixture(lDiff, lMaterial.Get()); };
 		if (!TestTrue(TEXT("Material Diff opens in the original editor tab"), lDiff.IsValid()))
 			return;
-		if (!TestTrue(TEXT("Git history completed"), lDiff->m_History.WaitFor(FTimespan::FromSeconds(12))))
+		const auto lEditor = lDiff->m_MaterialEditor.Pin();
+		const UMaterial * const lPreview = CastChecked<UMaterial>(lEditor->GetMaterialInterface());
+		auto * const lPreviewExpression = CastChecked<UMaterialExpressionConstant>(lPreview->GetExpressions()[0]);
+		if (!TestNotNull(TEXT("The native working graph contains the expression"), lPreviewExpression->GraphNode.Get()))
 			return;
-		lDiff->Tick(FGeometry(), 0.0, 0.0f);
-		if (!TestTrue(TEXT("Git snapshot completed"), lDiff->m_Request.IsValid() && lDiff->m_Request.WaitFor(FTimespan::FromSeconds(12))))
+		lPreviewExpression->GraphNode->NodePosX += 256;
+
+		lDiff->DoStartMasterComparison();
+		if (!TestTrue(TEXT("Git snapshot completed"), lDiff->m_RevisionRequest.IsValid()
+			&& lDiff->m_RevisionRequest.WaitFor(FTimespan::FromSeconds(12))))
 			return;
 		lDiff->Tick(FGeometry(), 0.0, 0.0f);
 		lDiff->SlatePrepass(1.0f);
-		TestTrue(TEXT("Both material graphs are shown"), lDiff->m_OldGraph.IsValid() && lDiff->m_LockedGraph.IsValid());
-		TestTrue(TEXT("Material node value changed"), lDiff->m_Changes.ContainsByPredicate([](const auto & aChange)
-			{ return aChange->Display.Diff == EDiffType::NODE_PROPERTY && aChange->Display.ToolTip.ToString().Contains(TEXT("0.25"))
-				&& aChange->Display.ToolTip.ToString().Contains(TEXT("0.75")); }));
-		TestTrue(TEXT("Native graph reports node movement"), lDiff->m_Changes.ContainsByPredicate([](const auto & aChange)
-			{ return aChange->Display.Diff == EDiffType::NODE_MOVED; }));
+
+		const auto lControls = lDiff->m_Splitters[SBlueprintDiffEdit::RevisionSplit]->GetChildren()->GetChildAt(0);
+		TestEqual(TEXT("The material shares the revision header"), lControls->GetTag(), FName(TEXT("BlueprintDiffEditRevisionControls")));
+		const auto * const lHeader = lControls->GetChildren()->GetChildAt(0)->GetChildren();
+		TestTrue(TEXT("The revision header includes the shared Stage button"), lHeader->Num() == 3
+			&& lHeader->GetChildAt(1)->GetTag() == FName(TEXT("BlueprintDiffStageCurrentFile")));
+		const auto * const lGraph = lDiff->m_Graphs.FindByPredicate([](const auto & aRow)
+		{
+			return aRow->Section == EBlueprintDiffSection::Graph;
+		});
+		if (!TestTrue(TEXT("A material graph has a row in the common section list"), lGraph != nullptr))
+			return;
+		lDiff->DoSelectGraph(*lGraph, ESelectInfo::OnNavigation);
+		TestTrue(TEXT("Both material graphs are shown"), lDiff->m_RevisionGraphEditor.IsValid() && lDiff->m_LockedWorkingEditor.IsValid());
+		const int32 lProperty = lDiff->m_Changes.IndexOfByPredicate([](const auto & aChange)
+		{
+			return aChange->Tooltip.ToString().Contains(TEXT("0.25")) && aChange->Tooltip.ToString().Contains(TEXT("0.75"));
+		});
+		const int32 lMoved = lDiff->m_Changes.IndexOfByPredicate([](const auto & aChange)
+		{
+			return aChange->Label.ToString().StartsWith(TEXT("Moved "));
+		});
+		const bool lHasProperty = TestTrue(TEXT("The material value change shows both values"), lProperty != INDEX_NONE);
+		const bool lHasMovement = TestTrue(TEXT("The material graph lists the node movement"), lMoved != INDEX_NONE);
+		if (lHasProperty && lHasMovement)
+			TestTrue(TEXT("The material value change is listed before node movement"), lMoved > lProperty);
+		else
+		{
+			for (const auto & lChange : lDiff->m_Changes)
+				AddInfo(FString::Printf(TEXT("Graph change: %s (%s)"), *lChange->Label.ToString(), *lChange->Tooltip.ToString()));
+		}
 		TestTrue(TEXT("Working expression and graph stay untouched"), lExpression->GraphNode.Get() == lOriginalNode
 			&& lMaterial->MaterialGraph.Get() == lOriginalGraph && lExpression->R == 0.75f);
 	});
@@ -111,23 +178,20 @@ void FMaterialDiffTests::Define()
 			RF_Public | RF_Standalone);
 		ON_SCOPE_EXIT { lPackage->SetDirtyFlag(false); };
 
-		const TSharedPtr<SMaterialDiffEdit> lDiff = SMaterialDiffEdit::Open(lMaterial);
+		const TSharedPtr<SBlueprintDiffEdit> lDiff = OpenMaterialFixture(*this, lMaterial);
 		ON_SCOPE_EXIT { CloseMaterialFixture(lDiff, lMaterial); };
 		if (!TestTrue(TEXT("Material Diff hosted in the native material editor"), lDiff.IsValid()))
 			return;
-		const TSharedPtr<IMaterialEditor> lEditor = lDiff->m_Editor.Pin();
+		const TSharedPtr<IMaterialEditor> lEditor = lDiff->m_MaterialEditor.Pin();
 		const TSharedPtr<SDockTab> lTab = lDiff->m_HostTab.Pin();
 		const TSharedPtr<SWidget> lNativeContent = lDiff->m_OriginalContent;
 
-		lDiff->m_RevisionMaterial.Reset(lRevision.Get());
-		lDiff->DoRefreshComparison();
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
+		lDiff->DoRebuildGraphList();
 		UMaterial * const lPreview = Cast<UMaterial>(lEditor->GetMaterialInterface());
-		const TSharedPtr<SGraphEditor> lWorking = lDiff->m_LockedGraph.Pin();
-		if (!TestTrue(TEXT("Working pane is the native preview graph"), lPreview && lPreview != lMaterial
-			&& lWorking && lWorking->GetCurrentGraph() == lPreview->MaterialGraph.Get() && lWorking->GetGraphPanel()))
+		if (!TestTrue(TEXT("The working material is the native preview"), lPreview && lPreview != lMaterial))
 			return;
-		TestTrue(TEXT("Historical pane is read-only"), lDiff->m_OldGraph && !lDiff->m_OldGraph->GetGraphPanel()->IsGraphEditable());
-		TestTrue(TEXT("The native right panel remains editable"), lWorking->GetGraphPanel()->IsGraphEditable());
+		TestFalse(TEXT("An unchanged material graph has no historical graph panel"), lDiff->m_RevisionGraphEditor.IsValid());
 
 		UMaterialExpression * const lNode = lEditor->CreateNewMaterialExpression(UMaterialExpressionConstant::StaticClass(),
 			FVector2D(200, 150), true, false, lPreview->MaterialGraph);
@@ -137,13 +201,36 @@ void FMaterialDiffTests::Define()
 		TestTrue(TEXT("Editing scheduled a comparison refresh"), lDiff->m_RefreshAt > 0);
 		lDiff->m_RefreshAt = 1;
 		lDiff->Tick(FGeometry(), 0.0, 0.0f);
-		TestTrue(TEXT("Unapplied expression appears in the comparison"), lDiff->m_Changes.ContainsByPredicate([lNode](const auto & aChange)
-			{ return lNode && aChange->Display.Diff == EDiffType::NODE_ADDED && aChange->NewNode.Get() == lNode->GraphNode.Get(); }));
+		const auto * const lGraph = lDiff->m_Graphs.FindByPredicate([](const auto & aRow)
+		{
+			return aRow->Section == EBlueprintDiffSection::Graph;
+		});
+		if (!TestTrue(TEXT("The live change creates a graph section"), lGraph != nullptr))
+			return;
+		lDiff->DoSelectGraph(*lGraph, ESelectInfo::OnNavigation);
+		const TSharedPtr<SGraphEditor> lWorking = lDiff->m_LockedWorkingEditor.Pin();
+		if (!TestTrue(TEXT("The working pane is the native preview graph"),
+			lWorking && lWorking->GetCurrentGraph() == lPreview->MaterialGraph.Get() && lWorking->GetGraphPanel()))
+			return;
+		TestTrue(TEXT("Historical pane is read-only"),
+			lDiff->m_RevisionGraphEditor && !lDiff->m_RevisionGraphEditor->GetGraphPanel()->IsGraphEditable());
+		TestTrue(TEXT("The native right panel remains editable"), lWorking->GetGraphPanel()->IsGraphEditable());
+		const auto * const lChange = lDiff->m_Changes.FindByPredicate([lNode](const auto & aChange)
+		{
+			return lNode && aChange->WorkingNode == lNode->GraphNode->NodeGuid && !aChange->RevisionNode.IsValid();
+		});
+		if (TestTrue(TEXT("The unapplied expression appears in the shared change list"), lChange != nullptr))
+		{
+			lWorking->ClearSelectionSet();
+			lDiff->m_ChangeList->Private_OnItemClicked(*lChange);
+			TestTrue(TEXT("Selecting the change selects the node in the native editor"),
+				lWorking->GetSelectedNodes().Contains(lNode->GraphNode.Get()));
+		}
 		TestTrue(TEXT("The live graph displays the diff outlines"),
-			BlueprintDiffGraphPanel::GetResults(*lWorking->GetGraphPanel()) == lDiff->m_WorkingHighlights);
+			BlueprintDiffGraphPanel::GetResults(*lWorking->GetGraphPanel()) == lDiff->m_NodeHighlights);
 		TestTrue(TEXT("The native Apply command succeeds"), lEditor->GetToolkitCommands()->TryExecuteAction(FMaterialEditorCommands::Get().Apply.ToSharedRef()));
 		TestEqual(TEXT("Apply updates the actual material"), lMaterial->GetExpressions().Num(), 1);
-		TestTrue(TEXT("The diff remains attached to the material after Apply"), lDiff->m_Source.Get() == lMaterial);
+		TestTrue(TEXT("The diff remains attached to the material after Apply"), lDiff->m_WorkingAsset.Get() == lMaterial);
 
 		lDiff->Close();
 		TestTrue(TEXT("Close Diff restores the original editor widget"), lTab && lTab->GetContent() == lNativeContent.ToSharedRef());
@@ -161,15 +248,15 @@ void FMaterialDiffTests::Define()
 		lMaterial->SetParentEditorOnly(UMaterial::GetDefaultMaterial(MD_Surface));
 		lRevision->SetParentEditorOnly(lMaterial->Parent);
 
-		const TSharedPtr<SMaterialDiffEdit> lDiff = SMaterialDiffEdit::Open(lMaterial.Get());
+		const TSharedPtr<SBlueprintDiffEdit> lDiff = OpenMaterialFixture(*this, lMaterial.Get());
 		ON_SCOPE_EXIT { CloseMaterialFixture(lDiff, lMaterial.Get()); };
 		if (!TestTrue(TEXT("Diff hosted in the native Material Instance editor"), lDiff.IsValid()))
 			return;
-		lDiff->m_RevisionMaterial.Reset(lRevision.Get());
-		lDiff->DoRefreshComparison();
-		TestFalse(TEXT("Instances have no local graph"), lDiff->m_OldGraph.IsValid() || lDiff->m_LockedGraph.IsValid());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
+		lDiff->DoRebuildGraphList();
+		TestFalse(TEXT("Instances have no local graph"), lDiff->m_RevisionGraphEditor.IsValid() || lDiff->m_LockedWorkingEditor.IsValid());
 
-		const TSharedPtr<IMaterialEditor> lEditor = lDiff->m_Editor.Pin();
+		const TSharedPtr<IMaterialEditor> lEditor = lDiff->m_MaterialEditor.Pin();
 		const auto * lObjects = lEditor->GetObjectsCurrentlyBeingEdited();
 		UObject * const * lProxy = lObjects->FindByPredicate([](const UObject * aObject) { return aObject->IsA<UMaterialEditorInstanceConstant>(); });
 		if (!TestNotNull(TEXT("Native editor has an instance parameter proxy"), lProxy))
@@ -188,8 +275,16 @@ void FMaterialDiffTests::Define()
 		TestTrue(TEXT("Instance edit scheduled a comparison refresh"), lDiff->m_RefreshAt > 0);
 		lDiff->m_RefreshAt = 1;
 		lDiff->Tick(FGeometry(), 0.0, 0.0f);
-		TestTrue(TEXT("New instance override appears in the diff"), lDiff->m_Changes.ContainsByPredicate([](const auto & aChange)
-			{ return aChange->Display.Diff == EDiffType::OBJECT_PROPERTY && aChange->Display.ToolTip.ToString().Contains(TEXT("0.875")); }));
+		const auto * const lChange = lDiff->m_Changes.FindByPredicate([](const auto & aChange)
+		{
+			return aChange->WorkingValue.ToString().Contains(TEXT("0.875"));
+		});
+		if (TestTrue(TEXT("New instance override appears in the diff"), lChange != nullptr))
+		{
+			lDiff->m_ChangeList->SetSelection(*lChange, ESelectInfo::OnNavigation);
+			TestTrue(TEXT("The instance value uses the shared settings pane"), lDiff->m_ActiveSetting == *lChange
+				&& lDiff->m_SettingComparison && lDiff->m_SelectedGraph->Section == EBlueprintDiffSection::Settings);
+		}
 	});
 }
 

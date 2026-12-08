@@ -5,7 +5,6 @@
 #include "Containers/Ticker.h"
 #include "ContentBrowserModule.h"
 #include "Editor.h"
-#include "Engine/Blueprint.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "HAL/PlatformTime.h"
 #include "IContentBrowserSingleton.h"
@@ -168,7 +167,7 @@ void SBlueprintDiffChanges::Construct(const FArguments & aArgs)
 {
 	m_ContextFilename = aArgs._ContextFilename;
 	m_Compact = aArgs._Compact;
-	m_OnOpenBlueprint = aArgs._OnOpenBlueprint;
+	m_OnOpenAsset = aArgs._OnOpenAsset;
 	m_OnBeforeReload = aArgs._OnBeforeReload;
 
 	TSharedPtr<SHeaderRow> lHeader;
@@ -542,9 +541,10 @@ void SBlueprintDiffChanges::DoOpen(FFilePtr aFile)
 		m_Error = LOCTEXT("AssetNotFound", "The file could not be loaded as an Unreal asset.");
 		return;
 	}
-	if (m_OnOpenBlueprint.IsBound() && lObject->IsA<UBlueprint>())
-		m_OnOpenBlueprint.Execute(lAsset);
-	else if (!GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(lObject))
+	if (m_OnOpenAsset.IsBound() && m_OnOpenAsset.Execute(lObject))
+		return;
+
+	if (!GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(lObject))
 		m_Error = LOCTEXT("EditorFailed", "The asset editor could not open this file.");
 }
 

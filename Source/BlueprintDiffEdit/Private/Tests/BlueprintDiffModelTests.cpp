@@ -993,7 +993,7 @@ void FBlueprintDiffToolbarTests::Define()
 		{
 			const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, aEditor, aHost, aBlueprint);
 			aHost->SetContent(lDiff);
-			lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+			lDiff->m_RevisionAsset.Reset(lRevision.Get());
 			lDiff->DoRebuildGraphList();
 			return lDiff;
 		};
@@ -1119,7 +1119,7 @@ void FBlueprintDiffToolbarTests::Define()
 			lHost->SetContent(lDiff);
 			ON_SCOPE_EXIT { lDiff->Close(); };
 			TestTrue(TEXT("Opening Diff & Edit from Designer opens Graph"), lEditor->GetCurrentMode() == TEXT("GraphName"));
-			lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+			lDiff->m_RevisionAsset.Reset(lRevision.Get());
 			lDiff->DoRebuildGraphList();
 			TestTrue(TEXT("The widget-only diff selects the Widgets section"),
 				lDiff->m_SelectedGraph && lDiff->m_SelectedGraph->Section == EBlueprintDiffSection::Widgets);
@@ -1173,7 +1173,7 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 
 		const auto * lRow = lDiff->m_Graphs.FindByPredicate([lNewFunction](const auto & aRow)
@@ -1277,7 +1277,7 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 
 		const auto * lFunctionRow = lDiff->m_Graphs.FindByPredicate([lWorkingFunction](const auto & aRow)
@@ -1709,7 +1709,7 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 
 		const auto * lCategoryRow = lDiff->m_Graphs.FindByPredicate([lWorkingCategory](const auto & aRow)
@@ -1844,7 +1844,7 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 		const TSharedPtr<SMyBlueprint> lMyBlueprint = static_cast<FBlueprintEditor &>(*lEditor).GetMyBlueprintWidget();
 		if (!TestNotNull(TEXT("Native My Blueprint panel"), lMyBlueprint.Get()))
@@ -1957,19 +1957,25 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
-		lDiff->DoRebuildGraphList();
+		lDiff->DoApplyRevision(lRevision->GetOutermost(), FString(), FBlueprintDiffCommit(), nullptr);
 		if (!TestTrue(TEXT("Widgets section selected"), lDiff->m_SelectedGraph
 			&& lDiff->m_SelectedGraph->Section == EBlueprintDiffSection::Widgets)
-			|| !TestTrue(TEXT("Historical preview has a separate widget tree"),
-				lDiff->m_RevisionWidgetTree.IsValid() && lDiff->m_RevisionWidgetTree.Get() != lRevision->WidgetTree))
+			|| !TestTrue(TEXT("Widget differences use the shared settings pane"),
+				lDiff->m_SettingComparison && lDiff->m_ActiveSetting
+				&& lDiff->m_ActiveSetting->RevisionValue.ToString().Contains(TEXT("Before"))
+				&& lDiff->m_ActiveSetting->WorkingValue.ToString().Contains(TEXT("After"))))
 		{
 			return;
 		}
-		TestTrue(TEXT("The old widget root is rendered in Slate"), lDiff->m_RevisionWidgetPreview.IsValid()
-			&& lDiff->m_RevisionWidgetTree->RootWidget->GetCachedWidget().IsValid());
-		if (!TestTrue(TEXT("The widget diff has a change to click"), !lDiff->m_Changes.IsEmpty()))
+		UUserWidget * const lPreview = lDiff->m_RevisionWidgetInstance.Get();
+		if (!TestTrue(TEXT("The historical layout is rendered as a native design-time widget"),
+			lPreview && lPreview->GetClass() == lRevision->GeneratedClass && lPreview->IsDesignTime()
+			&& lPreview->GetCachedWidget().IsValid()))
 			return;
+		const UTextBlock * const lOldText = lPreview->WidgetTree->FindWidget<UTextBlock>(TEXT("Caption"));
+		TestTrue(TEXT("The preview shows the historical caption"), lOldText && lOldText->GetText().ToString() == TEXT("Before"));
+		lDiff->DoFocusChange(lDiff->m_Changes[0], ESelectInfo::Direct);
+		TestTrue(TEXT("Selecting a change reuses the native preview"), lDiff->m_RevisionWidgetInstance.Get() == lPreview);
 		lDiff->m_ChangeList->Private_OnItemClicked(lDiff->m_Changes[0]);
 		TestEqual(TEXT("The right-hand editor is in Designer"), lEditor->GetCurrentMode(), FName(TEXT("DesignerName")));
 
@@ -1977,12 +1983,23 @@ void FBlueprintDiffToolbarTests::Define()
 		TestTrue(TEXT("Selecting the widget diff selects the working widget"), lEditor->GetSelectedWidgets().Contains(
 			lEditor->GetReferenceFromTemplate(lText)));
 
-		lText->SetText(FText::FromString(TEXT("Before")));
+		const TStrongObjectPtr<UWidgetBlueprint> lEarlier(CreateWidgetFixtureBlueprint(FText::FromString(TEXT("Earlier"))));
+		ON_SCOPE_EXIT { lEarlier->GetOutermost()->SetDirtyFlag(false); };
+		const TWeakPtr<SWidget> lPreviewSlate = lPreview->GetCachedWidget();
+		lDiff->DoApplyRevision(lEarlier->GetOutermost(), FString(), FBlueprintDiffCommit(), nullptr);
+		const UUserWidget * const lEarlierPreview = lDiff->m_RevisionWidgetInstance.Get();
+		const auto * const lEarlierText = lEarlierPreview ? lEarlierPreview->WidgetTree->FindWidget<UTextBlock>(TEXT("Caption")) : nullptr;
+		TestTrue(TEXT("Switching revisions replaces the preview with the earlier layout"),
+			lEarlierPreview && lEarlierPreview != lPreview && lEarlierText && lEarlierText->GetText().ToString() == TEXT("Earlier"));
+		TestFalse(TEXT("Switching revisions releases the previous Slate widget"), lPreviewSlate.IsValid());
+
+		lText->SetText(FText::FromString(TEXT("Earlier")));
 		lDiff->DoRebuildGraphList();
 		TestTrue(TEXT("Changing the working widget removes the resolved differences"), lDiff->m_Widgets.IsEmpty());
+		TestFalse(TEXT("Leaving the resolved Widgets section releases the preview"), lDiff->m_RevisionWidgetInstance.IsValid());
 	});
 
-	It("Renders inherited Widget Blueprint slots with historical content", [this]
+	It("Compares inherited Widget Blueprint slot values", [this]
 	{
 		const TStrongObjectPtr<UWidgetBlueprint> lParent(CreateWidgetFixtureBlueprint(FText::FromString(TEXT("Parent"))));
 		const FName SLOT_NAME(TEXT("InheritedSlot"));
@@ -2018,7 +2035,7 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 		const auto * lWidgetsRow = lDiff->m_Graphs.FindByPredicate([](const auto & aRow)
 		{
@@ -2027,15 +2044,15 @@ void FBlueprintDiffToolbarTests::Define()
 		if (!TestTrue(TEXT("Inherited widget differences have a Widgets row"), lWidgetsRow != nullptr))
 			return;
 		lDiff->m_GraphList->SetSelection(*lWidgetsRow, ESelectInfo::OnNavigation);
-		if (!TestTrue(TEXT("Historical Designer renders a copied inherited layout"), lDiff->m_RevisionWidgetTree.IsValid()
-			&& lDiff->m_RevisionWidgetPreview.IsValid() && lDiff->m_RevisionWidgetTree->RootWidget != lParent->WidgetTree->RootWidget))
-			return;
-
-		const UNamedSlot * const lPreviewSlot = lDiff->m_RevisionWidgetTree->FindWidget<UNamedSlot>(SLOT_NAME);
-		const UTextBlock * const lPreviewText = lPreviewSlot ? Cast<UTextBlock>(lPreviewSlot->GetContent()) : nullptr;
-		if (TestNotNull(TEXT("Historical override is inside the inherited slot"), lPreviewText))
-			TestTrue(TEXT("Preview uses the historical override value"), lPreviewText->GetText().EqualTo(OLD_TEXT));
-		TestNull(TEXT("Preview did not alter the parent template"), lSlot->GetContent());
+		TestTrue(TEXT("The shared comparison shows the selected slot values"), lDiff->m_SettingComparison
+			&& lDiff->m_ActiveSetting && lDiff->m_ActiveSetting->WorkingWidget == TEXT("SlotCaption")
+			&& lDiff->m_ActiveSetting->RevisionValue.ToString().Contains(OLD_TEXT.ToString())
+			&& lDiff->m_ActiveSetting->WorkingValue.ToString().Contains(TEXT("Working slot content")));
+		const UUserWidget * const lPreview = lDiff->m_RevisionWidgetInstance.Get();
+		const auto * const lPreviewSlot = lPreview ? lPreview->WidgetTree->FindWidget<UNamedSlot>(SLOT_NAME) : nullptr;
+		const auto * const lPreviewText = lPreviewSlot ? Cast<UTextBlock>(lPreviewSlot->GetContent()) : nullptr;
+		TestTrue(TEXT("Native preview renders the revision's inherited named slot"), lPreviewText && lPreviewText->GetText().EqualTo(OLD_TEXT));
+		TestNull(TEXT("Comparing the override keeps the parent template intact"), lSlot->GetContent());
 	});
 
 	It("Loads a serialized Git revision before full history and saves a reverted function", [this]
@@ -2353,8 +2370,8 @@ void FBlueprintDiffToolbarTests::Define()
 			lDiff->m_RevisionRequest.IsValid() && lDiff->m_RevisionRequest.WaitFor(FTimespan::FromSeconds(12))))
 			return;
 		lDiff->DoFinishRevision();
-		if (!TestTrue(TEXT("An isolated serialized revision was applied"), lDiff->m_RevisionBlueprint.IsValid()
-			&& lDiff->m_RevisionBlueprint.Get() != lWorking.Get() && lDiff->m_Commit.Subject == TEXT("Before")))
+		if (!TestTrue(TEXT("An isolated serialized revision was applied"), lDiff->m_RevisionAsset.IsValid()
+			&& lDiff->m_RevisionAsset.Get() != lWorking.Get() && lDiff->m_Commit.Subject == TEXT("Before")))
 		{
 			AddInfo(lDiff->m_Status.ToString());
 			return;
@@ -2367,13 +2384,13 @@ void FBlueprintDiffToolbarTests::Define()
 		}));
 		IFileManager::Get().FindFiles(lAfter, *lSnapshots, true, false);
 		TestEqual(TEXT("Loaded snapshots are removed after detaching the linker"), lAfter.Num(), lBefore.Num());
-		const TWeakObjectPtr<UBlueprint> lActiveRevision(lDiff->m_RevisionBlueprint.Get());
+		const TWeakObjectPtr<UObject> lActiveRevision(lDiff->m_RevisionAsset.Get());
 		lDiff->m_GitHistoryRequest = MoveTemp(lFullHistory);
 		if (!TestTrue(TEXT("Full history completes separately"), lDiff->m_GitHistoryRequest.WaitFor(FTimespan::FromSeconds(12))))
 			return;
 		lDiff->DoProcessGitHistory();
 		TestTrue(TEXT("History publication retains the already loaded revision"),
-			lActiveRevision.Get() == lDiff->m_RevisionBlueprint.Get() && !lDiff->m_RevisionRequest.IsValid());
+			lActiveRevision.Get() == lDiff->m_RevisionAsset.Get() && !lDiff->m_RevisionRequest.IsValid());
 		if (!TestEqual(TEXT("Full history contains the committed file"), lDiff->m_Revisions.Num(), 1))
 			return;
 		lDiff->DoLoadRevision(lDiff->m_Revisions[0]);
@@ -2392,7 +2409,7 @@ void FBlueprintDiffToolbarTests::Define()
 			return aChange->LocalVariable.Property == GET_MEMBER_NAME_CHECKED(FBPVariableDescription, VarType);
 		}));
 		TestTrue(TEXT("The function has a native context action"), lDiff->DoBuildGraphMenu().IsValid());
-		lDiff->DoRevertFunction(*lRow, TWeakObjectPtr<UBlueprint>(lDiff->m_RevisionBlueprint.Get()));
+		lDiff->DoRevertFunction(*lRow, TWeakObjectPtr<UBlueprint>(CastChecked<UBlueprint>(lDiff->m_RevisionAsset.Get())));
 		FKismetEditorUtilities::CompileBlueprint(lWorking.Get());
 		TestTrue(TEXT("Reverted Blueprint compiles"), lWorking->Status != BS_Error);
 		if (!TestTrue(TEXT("Reverted package can be saved"), UPackage::SavePackage(lPackage, lWorking.Get(), *lFile, lSaveArgs)))
@@ -2456,7 +2473,7 @@ void FBlueprintDiffToolbarTests::Define()
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking.Get());
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 		if (!TestTrue(TEXT("The real panel shows the working graph and historical comparison"), lDiff->m_RevisionGraphEditor.IsValid()
 			&& lEditor->GetFocusedGraph() == lWorkingGraph))
@@ -2575,7 +2592,7 @@ void FBlueprintDiffToolbarTests::Define()
 		lHost->SetContent(lDiff);
 		ON_SCOPE_EXIT { lDiff->Close(); };
 
-		lDiff->m_RevisionBlueprint.Reset(lRevision.Get());
+		lDiff->m_RevisionAsset.Reset(lRevision.Get());
 		lDiff->DoRebuildGraphList();
 		if (!TestTrue(TEXT("Diff results are installed on the original editable panel"), lWorkingResults.IsValid()))
 			return;
@@ -2681,7 +2698,7 @@ void FBlueprintDiffToolbarTests::Define()
 
 		const TSharedRef<SBlueprintDiffEdit> lDiff = SNew(SBlueprintDiffEdit, lEditor, lHost.ToSharedRef(), lWorking->Get());
 		lHost->SetContent(lDiff);
-		lDiff->m_RevisionBlueprint.Reset(lRevision->Get());
+		lDiff->m_RevisionAsset.Reset(lRevision->Get());
 		lDiff->DoRebuildGraphList();
 		TestTrue(TEXT("The changed Event Graph is selected"),
 			lDiff->m_SelectedGraph && lDiff->m_SelectedGraph->Root.Working.Get() == lWorkingNode->GetGraph());

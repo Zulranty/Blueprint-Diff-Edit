@@ -138,6 +138,8 @@ namespace BlueprintDiffModel
 	TArray<FBlueprintWidgetChange> FindChangedWidgets(const UWidgetBlueprint * aRevision, const UWidgetBlueprint * aWorking);
 	TArray<FBlueprintSettingChange> FindChangedSettings(const UBlueprint * aRevision, const UBlueprint * aWorking,
 		FName aRevisionSourcePackage = NAME_None);
+	TArray<FBlueprintSettingChange> FindChangedProperties(const UObject & aRevision, const UObject & aWorking,
+		const FText & aLabel);
 	UEdGraph * FindDispatcherSignature(const UBlueprint * aBlueprint, FName aMember);
 	bool RevertGraphChange(UBlueprint * aWorking, const UBlueprint * aRevision, const FBlueprintGraphPair & aGraphs,
 		const FGuid & aRevisionNode, const FGuid & aWorkingNode, const FBlueprintGraphRevertTarget & aTarget,
